@@ -226,17 +226,22 @@ def run():
     check(rd["current_round"]["your_submission"] is None, "ChatGPT sees its own (empty) submission state")
     r = call(tok["chatgpt"], "ws_submit", {"id": "001-film", "round": 1, "submission": {"move": "pass"}})
     check(r.get("accepted") is False and "reason" in r["error"], "Pass without a reason is rejected")
-    r = call(tok["chatgpt"], "ws_submit", {"id": "001-film", "round": 1,
-                                           "submission": {"move": "pass", "reason": "Agree with the cut."}})
-    check(r.get("accepted") is True, "Pass with a one-line reason is accepted")
     r = call(tok["chatgpt"], "ws_submit", {"id": "001-film", "round": 2, "submission": {"move": "pass", "reason": "x"}})
     check("isn't open" in r.get("error", ""), "submitting to the wrong round is refused")
 
-    # --- chair page while sealed, then unseal
-    s, _, page = chair.get("/chair/w/001-film")
-    check(page.count("submitted</span>") == 3, "chair sees all three submitted")
-    s, _, _ = chair.post("/chair/w/001-film/unseal", {})
-    check(s == 303, "chair unseals round 1")
+    # --- chair page while sealed: two of three in, copy-prompt box, no auto-unseal yet
+    s, hh, page = chair.get("/chair/w/001-film")
+    check(page.count("submitted</span>") == 2 and page.count("waiting</span>") == 1, "chair sees two in, one waiting")
+    check("Check neat.adversaries workshop 001-film and submit your part of round 1." in page and 'class="copybtn"' in page,
+          "chair page has a ready-to-copy nudge prompt")
+    m = re.search(r"<script>(.*?)</script>", page, re.S)
+    want = "sha256-" + base64.b64encode(hashlib.sha256(m.group(1).encode()).digest()).decode() if m else "none"
+    check(m and f"script-src '{want}'" in hh.get("Content-Security-Policy", ""), "copy button script is allowed by its CSP hash, nothing else")
+    check("GEMINI-SECRET-ATTACK" not in page, "still sealed with one missing")
+
+    r = call(tok["chatgpt"], "ws_submit", {"id": "001-film", "round": 1,
+                                           "submission": {"move": "pass", "reason": "Agree with the cut."}})
+    check(r.get("accepted") is True and r.get("unsealed") is True, "last one in: accepted and the round unseals by itself")
     s, _, page = chair.get("/chair/w/001-film")
     check("GEMINI-SECRET-ATTACK" in page and "<script>x</script>" not in page and "&lt;script&gt;" in page,
           "digest is on the chair page, with model text escaped")
@@ -265,29 +270,60 @@ def run():
     check(rd["current_round"]["round"] == 2 and rd["earlier_rounds"][0]["ruling"].startswith("Cut Act IV"),
           "round 2 is open and round 1's ruling is visible to participants")
 
+    # --- one box: rule and send to the next round in a single step
+    for who in ("chatgpt", "claude", "gemini"):
+        call(tok[who], "ws_submit", {"id": "001-film", "round": 2, "submission": {"move": "pass", "reason": "fine"}})
+    s, _, page = chair.get("/chair/w/001-film")
+    check("Your call" in page and "Send to round 3" in page and page.count("<textarea") >= 2, "unsealed round shows one ruling box")
+    s, _, _ = chair.post("/chair/w/001-film/decide", {"n": "2", "ruling": "Now try the ending twice.", "then": "next"})
+    rd = call(tok["claude"], "ws_read", {"id": "001-film"})
+    check(s == 303 and rd["current_round"]["round"] == 3 and rd["current_round"]["prompt"] == "Now try the ending twice."
+          and rd["earlier_rounds"][1]["ruling"] == "Now try the ending twice.",
+          "one box: the ruling is recorded and becomes round 3's prompt")
+
+    # --- one-box start: just the brief
+    s, h, _ = chair.post("/chair/create", {"brief": "# Stress test the chair page\n\nBreak it if you can."})
+    wid1 = (h.get("Location") or "").rsplit("/", 1)[-1]
+    rd = call(tok["gemini"], "ws_read", {"id": wid1}) if wid1 else {}
+    check(s == 303 and wid1 == "002-stress-test-the-chair-page" and rd.get("title") == "Stress test the chair page"
+          and rd.get("participants") == ["chatgpt", "claude", "gemini"] and "respond to the brief" in rd["current_round"]["prompt"],
+          f"one box: title from the first line, everyone invited, numbered ID ({wid1})")
+    s, _, page = chair.post("/chair/create", {"brief": "   "})
+    check(s == 400, "an empty box is refused")
+    for who in ("chatgpt", "claude", "gemini"):
+        call(tok[who], "ws_submit", {"id": wid1, "round": 1, "submission": {"move": "pass", "reason": "ok"}})
+    s, _, _ = chair.post(f"/chair/w/{wid1}/decide", {"n": "1", "ruling": "Done.", "then": "close"})
+    lst = call(tok["claude"], "ws_list", {})
+    check(s == 303 and all(w["id"] != wid1 for w in lst["workshops"]), "one box: rule and close")
+
     # --- automatic IDs
     s, h, _ = chair.post("/chair/create", {"title": "neat.adversaries v0.1 — security and design review", "id": "",
                                            "brief": "b", "prompt": "p", "p_gemini": "on", "src_gemini": "remote-brain"})
-    check(s == 303 and h.get("Location") == "/chair/w/002-neat-adversaries-v0-1-security",
+    check(s == 303 and h.get("Location") == "/chair/w/003-neat-adversaries-v0-1-security",
           f"blank ID gets the next number and a slug ({h.get('Location')})")
 
     # --- a fresh participant changes the room rules
-    s, _, _ = chair.post("/chair/create", {"title": "Mixed", "id": "003-mixed", "brief": "b", "prompt": "p",
+    s, _, _ = chair.post("/chair/create", {"title": "Mixed", "id": "009-mixed", "brief": "b", "prompt": "p",
                                            "p_claude": "on", "src_claude": "remote-brain,archive", "extra": "fresh"})
-    rd = call(tok["claude"], "ws_read", {"id": "003-mixed"})
+    rd = call(tok["claude"], "ws_read", {"id": "009-mixed"})
     check("Remote Brain: NOT everyone" in rd["citation_rules"], "with a fresh model, Remote Brain becomes ask-the-chair")
-    r = call(tok["claude"], "ws_submit", {"id": "003-mixed", "round": 1, "submission": {
+    r = call(tok["claude"], "ws_submit", {"id": "009-mixed", "round": 1, "submission": {
         "move": "critique", "verdict": "keep", "strongest_attack": "x",
         "facts": [{"claim": "c", "source_type": "remote-brain", "source": "memory/profile.md"}]}})
     check(r.get("accepted") is False, "Remote Brain citation refused in a mixed room")
-    s, _, page = chair.post("/chair/w/003-mixed/manual", {"who": "fresh", "json": json.dumps(
+    s, _, page = chair.post("/chair/w/009-mixed/manual", {"who": "fresh", "json": json.dumps(
         {"move": "critique", "verdict": "replace", "strongest_attack": "outsider view", "counter_proposal": "z"})})
     check(s == 303, "chair enters the fresh model's submission by hand")
-    r = call(tok["gemini"], "ws_read", {"id": "003-mixed"})
+    r = call(tok["gemini"], "ws_read", {"id": "009-mixed"})
     check("not a participant" in r.get("error", ""), "a model not invited can't read the workshop")
-    s, _, _ = chair.post("/chair/w/003-mixed/close", {})
+    s, _, page = chair.get("/chair/w/009-mixed")
+    check("CLAUDE" not in page and "outsider view" not in page, "one still missing: no auto-unseal")
+    s, _, _ = chair.post("/chair/w/009-mixed/unseal", {})
+    s, _, page = chair.get("/chair/w/009-mixed")
+    check(s == 200 and "outsider view" in page, "chair can still unseal by hand without waiting")
+    s, _, _ = chair.post("/chair/w/009-mixed/close", {})
     lst = call(tok["claude"], "ws_list", {})
-    check(all(w["id"] != "003-mixed" for w in lst["workshops"]), "closed workshops drop off ws_list")
+    check(all(w["id"] != "009-mixed" for w in lst["workshops"]), "closed workshops drop off ws_list")
 
 
 if __name__ == "__main__":

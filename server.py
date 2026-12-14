@@ -467,7 +467,7 @@ def ws_read(who, id):
             mine = read_sub(id, rnd["n"], who)
             out["current_round"]["your_submission"] = mine
             out["current_round"]["note"] = (
-                "This round is sealed. You can't see other participants' work until Joe unseals it. "
+                "This round is sealed. You can't see other participants' work until everyone is in (it then unseals by itself) or Joe unseals it. "
                 "Submit once with ws_submit; a rejected submission can be fixed and resent, an accepted one is final.")
     return out
 
@@ -492,8 +492,37 @@ def ws_submit(who, id, round, submission):
                   f"{id} r{rnd['n']}: {who} submitted", create_only=True)
     except Exists:
         return {"error": "You already submitted to this round. Submissions are final.", "accepted": False}
+    if maybe_auto_unseal(id):
+        return {"accepted": True, "round": rnd["n"], "unsealed": True,
+                "next": "You were the last one in, so the round is unsealed. Read the digest with ws_read. Joe rules next."}
     return {"accepted": True, "round": rnd["n"],
-            "next": "Sealed. Joe will unseal the round when everyone is in."}
+            "next": "Sealed. The round unseals by itself when everyone is in; then Joe rules."}
+
+
+def maybe_auto_unseal(wid):
+    """Unseal the open round once every participant has submitted. Returns True if it did."""
+    with _ws_lock:
+        ws, sha = load_ws(wid)
+        rnd = current_round(ws)
+        if not rnd or rnd["status"] != "open" or ws.get("status") != "open":
+            return False
+        if set(submitters(ws, rnd["n"])) < set(ws["participants"]):
+            return False
+        _unseal(ws, sha, rnd, auto=True)
+        return True
+
+
+def _unseal(ws, sha, rnd, auto=False):
+    wid = ws["id"]
+    rnd["status"], rnd["unsealed"] = "unsealed", _now()
+    if auto:
+        rnd["auto_unsealed"] = True
+    try:
+        STORE.put(wpath(wid, "rounds", f"r{rnd['n']}", "DIGEST.md"), build_digest(ws, rnd),
+                  f"{wid} r{rnd['n']}: digest", create_only=True)
+    except Exists:
+        pass
+    save_ws(ws, sha, f"{wid} r{rnd['n']}: unsealed" + (" (everyone in)" if auto else ""))
 
 
 RO = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
@@ -706,7 +735,16 @@ def esc(s):
     return html.escape(str(s if s is not None else ""), quote=True)
 
 
+COPY_JS = ("document.querySelectorAll('.copybtn').forEach(function(b){b.addEventListener('click',function(){"
+           "var t=b.previousElementSibling;t.select();"
+           "(navigator.clipboard?navigator.clipboard.writeText(t.value):Promise.reject()).catch(function(){document.execCommand('copy')});"
+           "b.textContent='Copied';setTimeout(function(){b.textContent='Copy'},1500)})});")
+COPY_JS_HASH = "sha256-" + base64.b64encode(hashlib.sha256(COPY_JS.encode()).digest()).decode()
+
+
 def page(title, body):
+    if 'class="copybtn"' in body:
+        body += f"<script>{COPY_JS}</script>"
     return (f'<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{esc(title)}</title><style>{CSS}</style></head><body>'
             f'<p class="mono"><a href="/chair">neat.adversaries</a> · chair</p>{body}</body></html>')
@@ -741,7 +779,7 @@ class Handler(BaseHTTPRequestHandler):
             # chatgpt.com, Google). Browsers apply form-action to that redirect, so only the
             # chair pages get form-action 'self'.
             fa = "" if self.path.startswith("/authorize") else "form-action 'self'; "
-            self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; {fa}frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; script-src '{COPY_JS_HASH}'; {fa}frame-ancestors 'none'")
             self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
@@ -1022,15 +1060,17 @@ class Handler(BaseHTTPRequestHandler):
             f'<input name="src_{n}" value="{esc(",".join(s))}"></div>' for n, s in DEFAULT_SOURCES.items())
         self.html(page("neat.adversaries", f"""<h1>Workshops<em>.</em></h1>{table}
 <div class="card"><h2>New workshop<em>.</em></h2><form method="post" action="/chair/create">{self.csrf_field(sess)}
-<label>Title</label><input name="title" required maxlength="120">
-<label>ID <span style="font-weight:400">(optional — leave blank to number it automatically)</span></label><input name="id" pattern="[a-z0-9][a-z0-9-]{{1,47}}" placeholder="auto">
-<label>Brief (participants see this, Markdown)</label><textarea name="brief" required></textarea>
-<label>Round 1 prompt / draft</label><textarea name="prompt" required></textarea>
+<label>What should they work on? <span style="font-weight:400">(first line becomes the title)</span></label>
+<textarea name="brief" required placeholder="Adversarial test of the server&#10;&#10;Find the weakest parts of ..."></textarea>
+<details><summary>Options</summary>
+<label>Title <span style="font-weight:400">(blank = first line)</span></label><input name="title" maxlength="120">
+<label>ID <span style="font-weight:400">(blank = next number)</span></label><input name="id" pattern="[a-z0-9][a-z0-9-]{{1,47}}" placeholder="auto">
+<label>Round 1 prompt <span style="font-weight:400">(blank = respond to the brief)</span></label><textarea name="prompt"></textarea>
 <p><b>Participants</b> and the sources each can reach (comma-separated: remote-brain, archive). A source is
 quotable only if everyone in the room can reach it.</p><div class="row">{boxes}</div>
 <label>Fresh or other participants (comma-separated names, no sources; you enter their submissions by hand)</label>
-<input name="extra" placeholder="fresh">
-<button class="go">Create and open round 1</button></form></div>
+<input name="extra" placeholder="fresh"></details>
+<button class="go">Start</button></form></div>
 <form method="post" action="/chair/logout">{self.csrf_field(sess)}<button>Sign out</button></form>"""))
 
     def chair_workshop(self, sess, wid):
@@ -1056,8 +1096,14 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
                     f'<li>{esc(p)}: ' + ('<span class=ok>submitted</span>' if p in done else '<span class=wait>waiting</span>') + "</li>"
                     for p in sorted(ws["participants"])) + "</ul>")
                 if ws.get("status") == "open":
-                    block.append(f'<form method="post" action="/chair/w/{esc(wid)}/unseal">{csrf}'
-                                 f'<button class="go">Unseal round {n}</button></form>')
+                    nudge = f"Check neat.adversaries workshop {wid} and submit your part of round {n}."
+                    block.append(f'<label>Paste this to whoever’s still waiting</label>'
+                                 f'<textarea class="copy" readonly rows="2">{esc(nudge)}</textarea>'
+                                 f'<button type="button" class="copybtn">Copy</button>'
+                                 f'<p style="font-weight:400">It unseals by itself once everyone is in.</p>')
+                    block.append(f'<details><summary>Unseal now without waiting</summary>'
+                                 f'<form method="post" action="/chair/w/{esc(wid)}/unseal">{csrf}'
+                                 f'<button>Unseal round {n}</button></form></details>')
                     manual = [p for p in sorted(ws["participants"]) if p not in done]
                     if manual:
                         opts = "".join(f"<option>{esc(p)}</option>" for p in manual)
@@ -1074,11 +1120,14 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
                     block.append(f'<h3>Your ruling</h3><pre>{esc(r["ruling"])}</pre>')
                 elif ws.get("status") == "open":
                     block.append(
-                        f'<form method="post" action="/chair/w/{esc(wid)}/rule">{csrf}<input type="hidden" name="n" value="{n}">'
-                        f'<label>Ruling (what survives, what’s cut, what’s next)</label><textarea name="ruling" required></textarea>'
-                        f'<label>Credit ledger, one line each: idea | originated by | improved by | flaw caught by | outcome</label>'
-                        f'<textarea name="ledger" placeholder="Swap as climax | claude | chatgpt | — | kept"></textarea>'
-                        f'<button class="go">Record ruling</button></form>')
+                        f'<form method="post" action="/chair/w/{esc(wid)}/decide">{csrf}<input type="hidden" name="n" value="{n}">'
+                        f'<label>Your call <span style="font-weight:400">(what survives, what’s cut, what they do next)</span></label>'
+                        f'<textarea name="ruling" required></textarea>'
+                        f'<details><summary>Credit ledger (optional)</summary>'
+                        f'<label>One line each: idea | originated by | improved by | flaw caught by | outcome</label>'
+                        f'<textarea name="ledger" placeholder="Swap as climax | claude | chatgpt | — | kept"></textarea></details>'
+                        f'<button class="go" name="then" value="next">Send to round {n + 1}</button> '
+                        f'<button name="then" value="close">Rule and close</button></form>')
             block.append("</div>")
             parts.append("".join(block))
         if ws.get("status") == "open" and rnd and rnd["status"] == "ruled":
@@ -1117,12 +1166,12 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
         try:
             if path == "/chair/create":
                 return self.redirect(f"/chair/w/{chair_create(f)}")
-            m = re.match(r"^/chair/w/([a-z0-9-]+)/(unseal|rule|next|close|manual)$", path)
+            m = re.match(r"^/chair/w/([a-z0-9-]+)/(unseal|rule|next|close|manual|decide)$", path)
             if not m:
                 return self.send(404, {"error": "not found"})
             wid, action = m.groups()
             {"unseal": chair_unseal, "rule": chair_rule, "next": chair_next,
-             "close": chair_close, "manual": chair_manual}[action](wid, f)
+             "close": chair_close, "manual": chair_manual, "decide": chair_decide}[action](wid, f)
             return self.redirect(f"/chair/w/{wid}")
         except ValueError as e:
             return self.html(page("Problem", f"<p class=err>{esc(e)}</p><p><a href='/chair'>Back to workshops</a></p>"), 400)
@@ -1155,14 +1204,27 @@ def next_id(title):
     return f"{(max(nums) + 1 if nums else 1):03d}-{slug}"
 
 
+def title_from(text):
+    """First non-empty line of the brief, without Markdown heading marks, cut at a word near 80 chars."""
+    line = next((l.strip() for l in text.splitlines() if l.strip()), "")
+    line = re.sub(r"^#+\s*", "", line).strip(" *_")
+    if len(line) > 80:
+        line = line[:80].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+    return line
+
+
 def chair_create(f):
-    title = str(f.get("title", "")).strip()[:120]
+    brief = str(f.get("brief", "")).strip()
+    if not brief:
+        raise ValueError("Write what they should work on.")
+    title = (str(f.get("title", "")).strip() or title_from(brief))[:120]
+    prompt = str(f.get("prompt", "")).strip() or "Round 1: respond to the brief."
     wid = str(f.get("id", "")).strip().lower() or next_id(title)
     if not ID_RE.match(wid):
         raise ValueError("ID: lowercase letters, digits and dashes, 2-48 characters. Or leave it blank.")
-    brief, prompt = str(f.get("brief", "")).strip(), str(f.get("prompt", "")).strip()
-    if not (title and brief and prompt):
-        raise ValueError("Title, brief and round 1 prompt are all required.")
+    if not any(k.startswith("p_") for k in f) and not str(f.get("extra", "")).strip():
+        f = dict(f, **{f"p_{n}": "on" for n in DEFAULT_SOURCES},
+                 **{f"src_{n}": ",".join(v) for n, v in DEFAULT_SOURCES.items()})
     people = {}
     for n in DEFAULT_SOURCES:
         if f.get(f"p_{n}"):
@@ -1194,10 +1256,7 @@ def chair_unseal(wid, f):
         rnd = current_round(ws)
         if not rnd or rnd["status"] != "open":
             raise ValueError("No open round to unseal.")
-        rnd["status"], rnd["unsealed"] = "unsealed", _now()
-        STORE.put(wpath(wid, "rounds", f"r{rnd['n']}", "DIGEST.md"), build_digest(ws, rnd),
-                  f"{wid} r{rnd['n']}: digest", create_only=True)
-        save_ws(ws, sha, f"{wid} r{rnd['n']}: unsealed")
+        _unseal(ws, sha, rnd)
 
 
 def chair_manual(wid, f):
@@ -1257,6 +1316,14 @@ def chair_next(wid, f):
             raise ValueError("Rule on the current round before opening the next one.")
         ws["rounds"].append({"n": rnd["n"] + 1, "status": "open", "opened": _now(), "prompt": prompt})
         save_ws(ws, sha, f"{wid}: round {rnd['n'] + 1} open")
+
+
+def chair_decide(wid, f):
+    """One box: the ruling. 'next' also opens the next round with the ruling as its prompt."""
+    chair_rule(wid, f)
+    if f.get("then") == "close":
+        return chair_close(wid, f)
+    chair_next(wid, {"prompt": str(f.get("ruling", "")).strip()})
 
 
 def chair_close(wid, f):

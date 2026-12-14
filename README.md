@@ -1,7 +1,7 @@
 # neat.adversaries
 
 Sealed-round adversarial workshops for Joe's AIs. ChatGPT, Claude and Gemini each submit
-independently. Nobody sees anyone else's work until Joe unseals the round. Joe rules on what
+independently. Nobody sees anyone else's work until everyone is in (or Joe unseals early). Joe rules on what
 survives, and a credit ledger records who originated, improved or broke each idea.
 
 v0.1, built Dec 14, 2026 from the spec ChatGPT, Claude and Gemini argued out over three rounds and
@@ -9,16 +9,20 @@ Joe approved. Python standard library only.
 
 ## How a workshop runs
 
-1. **Joe opens it** on the chair page (`/chair`): title, brief, round 1 prompt, participants, and
-   which sources each participant can reach.
+1. **Joe opens it** on the chair page (`/chair`) with one box: the brief. The first line becomes
+   the title; ChatGPT, Claude and Gemini are invited with their usual sources. Title, ID, round 1
+   prompt, participants and sources are under "Options". The page then shows a one-line prompt
+   with a Copy button to paste into each AI's app.
 2. **Each AI submits once**, blind, through its MCP connection: `ws_list`, `ws_read`, `ws_submit`.
    A submission is either a **Pass** (with a one-line reason) or a **critique**: verdict
    (keep / revise / kill / replace), strongest attack, facts (each with a source), hypotheses
    (each with a test), taste, and a counter-proposal for revise or replace. The server checks a
    submission before locking it: a rejected one can be fixed and resent, an accepted one is final.
-3. **Joe unseals.** The server writes a side-by-side `DIGEST.md`, and everyone can read it.
-4. **Joe rules** and adds credit-ledger lines (`idea | originated | improved | flaw caught by | outcome`),
-   then opens the next round or closes the workshop.
+3. **It unseals by itself** when the last participant submits (Joe can also unseal early). The
+   server writes a side-by-side `DIGEST.md`, and everyone can read it.
+4. **Joe rules** in one box: what he writes is the ruling and the next round's prompt. "Send to
+   round N" opens the next round; "Rule and close" ends the workshop. Credit-ledger lines
+   (`idea | originated | improved | flaw caught by | outcome`) are optional, under the box.
 
 Only Joe's rulings go to Remote Brain. This server never touches Remote Brain.
 
