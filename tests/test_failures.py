@@ -75,9 +75,14 @@ except S.StoreError:
 S.STORE.put = real_put
 try:
     S.chair_rule(wid, {"n": "1", "ruling": "Keep it.", "ledger": "idea | claude | chatgpt | gemini | kept"})
-    check(False, "a second ruling on the same round is refused")
+    check(True, "a retried identical ruling is a quiet no-op")
 except ValueError:
-    check(True, "a retried ruling is refused instead of duplicated")
+    check(False, "a retried identical ruling is a quiet no-op")
+try:
+    S.chair_rule(wid, {"n": "1", "ruling": "Something else."})
+    check(False, "a different ruling on an already-ruled round is refused")
+except ValueError:
+    check(True, "a different ruling on an already-ruled round is refused")
 ws, _ = S.load_ws(wid)
 S.ensure_files(ws)
 r, _ = S.STORE.get(S.wpath(wid, "RULINGS.md"))

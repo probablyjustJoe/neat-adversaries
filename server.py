@@ -1931,6 +1931,10 @@ def chair_rule(wid, f, then=None):
             raise ValueError(f"Ledger line needs 5 parts separated by '|': {line}")
         entries.append(cells)
     uploads = check_uploads(f.get("_files") or [])
+    ws0, _ = load_ws(wid)                      # same ruling sent twice (double tap, reload): already done
+    done = next((r for r in ws0["rounds"] if str(r["n"]) == str(f.get("n"))), None)
+    if done and done.get("ruling") == ruling and not uploads:
+        return
     if uploads and then != "next":
         raise ValueError("Attachments go with 'Send to next round'. To close, remove them.")
     with _ws_lock:

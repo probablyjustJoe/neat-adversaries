@@ -401,6 +401,10 @@ def run():
     check(s == 303 and rd["current_round"]["round"] == 2 and any(a["name"] == "v2.png" and a["round"] == 2 for a in rd["attachments"]),
           "ruling + attachment: next round opens with the file attached to it")
 
+    s, _, _ = multipart("/chair/w/poster-review/decide", {"csrf": chair.csrf, "n": "1", "ruling": "Round 2: compare these.", "then": "next"}, [], chair.cookie)
+    rd = call(tok["claude"], "ws_read", {"id": "poster-review"})
+    check(s == 303 and rd["current_round"]["round"] == 2, "the same ruling sent twice (double tap) is a no-op, not an error")
+
     # --- one-box start: just the brief
     s, h, _ = chair.post("/chair/create", {"brief": "# Stress test the chair page\n\nBreak it if you can."})
     wid1 = (h.get("Location") or "").rsplit("/", 1)[-1]

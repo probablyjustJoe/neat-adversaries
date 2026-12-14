@@ -34,6 +34,13 @@
       img.src = url;
     });
   };
+  // One tap, one submit: buttons lock right after the form is sent (not before, or the clicked
+  // button's value would be left out).
+  document.querySelectorAll('form[method=post]').forEach(function (form) {
+    form.addEventListener('submit', function () {
+      setTimeout(function () { form.querySelectorAll('button').forEach(function (b) { b.disabled = true; }); }, 0);
+    });
+  });
   document.querySelectorAll('form[enctype="multipart/form-data"]').forEach(function (form) {
     form.addEventListener('submit', function (e) {
       var input = form.querySelector('input[type=file]');
