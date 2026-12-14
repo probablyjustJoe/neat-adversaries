@@ -298,6 +298,18 @@ def run():
     s, _, body = req("GET", "/health")
     check("data_repo" not in body, "/health doesn't name the data repo")
 
+    # --- ws_source: the running code, readable without GitHub
+    r = call(tok["gemini"], "ws_source", {})
+    check("server.py" in r.get("files", []) and ".env" not in json.dumps(r), "ws_source lists the server's files")
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+              "params": {"name": "ws_source", "arguments": {"path": "server.py", "start": 1, "lines": 5}}}),
+              {"Authorization": f"Bearer {tok['gemini']}", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    raw = c.getresponse().read().decode(); c.close()
+    check("lines 1-5 of" in raw and "Next page" in raw and "    1  " in raw, "ws_source pages through server.py with line numbers")
+    r = call(tok["gemini"], "ws_source", {"path": "../../etc/passwd"})
+    check("No such file" in r.get("error", ""), "ws_source refuses anything outside the code")
+
     # --- chair app: installable, notifications
     for path, ctype in (("/chair/manifest.webmanifest", "manifest+json"), ("/sw.js", "javascript"),
                         ("/chair/app.js", "javascript"), ("/chair/icon-180.png", "image/png"), ("/apple-touch-icon.png", "image/png")):

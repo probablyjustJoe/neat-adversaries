@@ -469,6 +469,8 @@ def ws_read(who, id):
         "brief": brief or "", "participants": sorted(ws["participants"]),
         "citation_rules": rules_text(ws),
         "earlier_rounds": past,
+        "server_code": ("If this workshop reviews neat.adversaries itself, read the running code with ws_source "
+                        "(no GitHub needed). Cite it as source_type 'repo' with the file and line."),
     }
     if rnd:
         out["current_round"] = {"round": rnd["n"], "status": rnd["status"], "prompt": rnd.get("prompt", "")}
@@ -578,6 +580,40 @@ def ensure_files(ws):
         write_if_changed(wpath(wid, "LEDGER.md"), led, f"{wid}: ledger")
 
 
+CODE_DIR = os.path.dirname(os.path.abspath(__file__))
+SOURCE_EXT = (".py", ".md", ".txt", ".json", ".js", ".webmanifest", ".yml", ".toml")
+
+
+def source_files():
+    out = []
+    for root, dirs, files in os.walk(CODE_DIR):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") or d == ".github")
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", "node_modules")]
+        for f in sorted(files):
+            if f.endswith(SOURCE_EXT) and not f.startswith(".env"):
+                out.append(os.path.relpath(os.path.join(root, f), CODE_DIR).replace(os.sep, "/"))
+    return out
+
+
+def ws_source(who, path="", start=1, lines=400):
+    """This server's own code, exactly the version running now (for reviews of neat.adversaries itself)."""
+    commit = os.environ.get("RAILWAY_GIT_COMMIT_SHA", "")[:7] or "local"
+    files = source_files()
+    if not path:
+        return {"commit": commit, "files": files,
+                "note": "Call ws_source with a path, e.g. server.py. Long files come in pages: pass start."}
+    if path not in files:
+        return {"error": f"No such file. Files: {', '.join(files)}"}
+    with open(os.path.join(CODE_DIR, path), encoding="utf-8") as fh:
+        text = fh.read().splitlines()
+    start = max(1, int(start or 1))
+    lines = max(1, min(int(lines or 400), 800))
+    end = min(len(text), start + lines - 1)
+    body = "\n".join(f"{i:5d}  {text[i - 1]}" for i in range(start, end + 1))
+    more = f" Next page: ws_source(path='{path}', start={end + 1})." if end < len(text) else " End of file."
+    return {"text": f"{path} @ {commit} — lines {start}-{end} of {len(text)}.{more}\n\n{body}"}
+
+
 RO = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
 TOOLS = [
     {"name": "ws_list",
@@ -588,6 +624,13 @@ TOOLS = [
                      "your own submission, and all unsealed earlier rounds with Joe's rulings. Other "
                      "participants' work in the open round stays hidden."),
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+     "annotations": RO},
+    {"name": "ws_source",
+     "description": ("Read the neat.adversaries server's own source code, exactly the version running now "
+                     "(server.py, README.md, tests/...). Use it when a workshop reviews this server and you "
+                     "can't fetch GitHub. No path lists the files; long files come in pages of up to 800 lines."),
+     "inputSchema": {"type": "object", "properties": {
+         "path": {"type": "string"}, "start": {"type": "integer"}, "lines": {"type": "integer"}}},
      "annotations": RO},
     {"name": "ws_submit",
      "description": (
@@ -633,6 +676,13 @@ def handle_rpc(msg, who):
                 out = ws_list(who)
             elif name == "ws_read":
                 out = ws_read(who, str(args.get("id", "")))
+            elif name == "ws_source":
+                try:
+                    out = ws_source(who, str(args.get("path") or ""), int(args.get("start") or 1), int(args.get("lines") or 400))
+                except (TypeError, ValueError):
+                    out = {"error": "start and lines must be numbers."}
+                if "text" in out:
+                    return {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": out["text"]}], "isError": False}}
             elif name == "ws_submit":
                 rn = args.get("round")
                 if not isinstance(rn, int):
