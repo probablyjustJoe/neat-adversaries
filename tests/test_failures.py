@@ -55,9 +55,9 @@ sub("gemini", wid)
 fail_once("DIGEST.md")
 try:
     S.chair_unseal(wid, {})
-    check(False, "simulated digest failure raised")
+    check(True, "a digest write failure doesn't fail the unseal")
 except S.StoreError:
-    pass
+    check(False, "a digest write failure doesn't fail the unseal")
 ws, _ = S.load_ws(wid)
 check(ws["rounds"][0]["status"] == "unsealed", "interrupted unseal: the round is unsealed, not stranded open")
 check(not sub("claude", wid).get("accepted"), "interrupted unseal: no submission can land afterwards")
@@ -130,6 +130,60 @@ check(S.participant_for("https://chatgpt.com/cb") == "chatgpt", "a normal redire
 for _ in range(8):
     S.record_fail("6.6.6.6")
 check(S.locked_out("6.6.6.6") and not S.locked_out("1.2.3.4"), "wrong passwords from one address don't lock out another")
+
+# 7b. Round 2 findings
+# The last submission is saved but auto-unseal hits a storage error: accepted anyway, round heals on next read
+wid = make("last-fail", ("chatgpt", "claude"))
+sub("chatgpt", wid)
+fail_once("workshop.json")
+r = sub("claude", wid)
+S.STORE.put = real_put
+check(r.get("accepted") is True and not r.get("unsealed"), "last submission + storage error: still told 'accepted'")
+check(S.load_ws(wid)[0]["rounds"][0]["status"] == "open", "(the round really was left open)")
+rd = S.ws_read("chatgpt", wid)
+check(rd["current_round"]["status"] == "unsealed" and "2 of 2" in rd["earlier_rounds"][0]["digest"],
+      "the next read finishes the unseal and shows the digest")
+
+# One-box decision is one save: a storage error can't leave it ruled-but-not-advanced
+fail_once("workshop.json")
+try:
+    S.chair_decide(wid, {"n": "1", "ruling": "Next: try X.", "then": "next"})
+except S.StoreError:
+    pass
+S.STORE.put = real_put
+ws, _ = S.load_ws(wid)
+check(ws["rounds"][0]["status"] == "unsealed" and len(ws["rounds"]) == 1, "failed decision changes nothing")
+S.chair_decide(wid, {"n": "1", "ruling": "Next: try X.", "then": "next"})
+ws, _ = S.load_ws(wid)
+check(ws["rounds"][0]["status"] == "ruled" and ws["rounds"][1]["prompt"] == "Next: try X.", "retrying the same decision works")
+fail_once("RULINGS.md")
+for p_ in ("chatgpt", "claude"):
+    sub(p_, wid, n=2)
+S.chair_decide(wid, {"n": "2", "ruling": "Done.", "then": "close"})
+S.STORE.put = real_put
+ws, _ = S.load_ws(wid)
+check(ws["status"] == "closed", "a failed RULINGS.md export doesn't block closing")
+S.heal(ws)
+r_, _ = S.STORE.get(S.wpath(wid, "RULINGS.md"))
+check(r_ and r_.count("## Round 2") == 1, "rulings file repaired on the next view")
+
+# Push endpoints: exact hosts are exact
+check(not S.push_endpoint_ok("https://evilfcm.googleapis.com/x") and S.push_endpoint_ok("https://fcm.googleapis.com/fcm/send/x")
+      and S.push_endpoint_ok("https://web.push.apple.com/Q") and not S.push_endpoint_ok("https://web.push.apple.com/Q\r\nX: 1"),
+      "push endpoint check: exact hosts exact, Apple subdomains ok, no control characters")
+
+# Bare numeric IDs count toward the next number
+S.chair_create({"brief": "x", "id": "077"})
+check(S.next_id("Next one").startswith("078-"), "a bare ID like 077 counts when numbering the next workshop")
+
+# ws_source never lists the data folder, even if it sits inside the code folder
+os.makedirs(os.path.join(S.CODE_DIR, "tmpdata", "workshops"), exist_ok=True)
+open(os.path.join(S.CODE_DIR, "tmpdata", "workshops", "secret.json"), "w").write("{}")
+S.DATA_DIR = os.path.join(S.CODE_DIR, "tmpdata")
+files = S.source_files()
+import shutil  # noqa: E402
+shutil.rmtree(os.path.join(S.CODE_DIR, "tmpdata"))
+check(not any(f.startswith("tmpdata") for f in files), "ws_source skips a data folder inside the code folder")
 
 # 8. Push notifications: encrypted the way a phone expects (RFC 8291), signed with VAPID (RFC 8292)
 from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402

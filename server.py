@@ -451,10 +451,7 @@ def ws_read(who, id):
     ws, _ = load_ws(id)
     if who not in ws["participants"]:
         return {"error": "You're not a participant in this workshop."}
-    try:
-        ensure_files(ws)
-    except StoreError as e:
-        print(f"ensure_files {id}: {e}", file=sys.stderr, flush=True)
+    ws = heal(ws, full=False)
     brief, _ = STORE.get(wpath(id, "brief.md"))
     rnd = current_round(ws)
     past = []
@@ -508,7 +505,12 @@ def ws_submit(who, id, round, submission):
                       f"{id} r{rnd['n']}: {who} submitted", create_only=True)
         except Exists:
             return {"error": "You already submitted to this round. Submissions are final.", "accepted": False}
-    if maybe_auto_unseal(id):
+    try:
+        unsealed = maybe_auto_unseal(id)
+    except StoreError as e:     # the submission is saved; the round heals on the next read or reminder pass
+        print(f"auto-unseal {id}: {e}", file=sys.stderr, flush=True)
+        unsealed = False
+    if unsealed:
         return {"accepted": True, "round": rnd["n"], "unsealed": True,
                 "next": "You were the last one in, so the round is unsealed. Read the digest with ws_read. Joe rules next."}
     return {"accepted": True, "round": rnd["n"],
@@ -538,7 +540,10 @@ def _unseal(ws, sha, rnd, auto=False):
     if auto:
         rnd["auto_unsealed"] = True
     save_ws(ws, sha, f"{wid} r{rnd['n']}: unsealed" + (" (everyone in)" if auto else ""))
-    write_if_changed(wpath(wid, "rounds", f"r{rnd['n']}", "DIGEST.md"), build_digest(ws, rnd), f"{wid} r{rnd['n']}: digest")
+    try:
+        write_if_changed(wpath(wid, "rounds", f"r{rnd['n']}", "DIGEST.md"), build_digest(ws, rnd), f"{wid} r{rnd['n']}: digest")
+    except StoreError as e:     # the round is unsealed either way; ensure_files() writes the digest later
+        print(f"digest {wid} r{rnd['n']}: {e}", file=sys.stderr, flush=True)
 
 
 def write_if_changed(path, text, message):
@@ -564,7 +569,19 @@ def ledger_md(ws):
                     for n, e in rows))
 
 
-def ensure_files(ws):
+def heal(ws, full=True):
+    """Finish anything a storage hiccup left half-done: unseal a full round, write missing files.
+    Never raises; returns the (possibly reloaded) workshop."""
+    try:
+        if maybe_auto_unseal(ws["id"]):
+            ws, _ = load_ws(ws["id"])
+        ensure_files(ws, full)
+    except StoreError as e:
+        print(f"heal {ws['id']}: {e}", file=sys.stderr, flush=True)
+    return ws
+
+
+def ensure_files(ws, full=True):
     """Rebuild the derived files (digests, RULINGS.md, LEDGER.md) from workshop.json if a write
     was interrupted. workshop.json is the single source of truth; this makes every retry safe."""
     wid = ws["id"]
@@ -573,6 +590,8 @@ def ensure_files(ws):
             p = wpath(wid, "rounds", f"r{r['n']}", "DIGEST.md")
             if STORE.get(p)[0] is None:
                 STORE.put(p, build_digest(ws, r), f"{wid} r{r['n']}: digest (repaired)")
+    if not full:
+        return
     if any(r.get("ruling") for r in ws["rounds"]):
         write_if_changed(wpath(wid, "RULINGS.md"), rulings_md(ws), f"{wid}: rulings")
     led = ledger_md(ws)
@@ -586,7 +605,11 @@ SOURCE_EXT = (".py", ".md", ".txt", ".json", ".js", ".webmanifest", ".yml", ".to
 
 def source_files():
     out = []
+    data = os.path.abspath(DATA_DIR) if DATA_DIR else None
     for root, dirs, files in os.walk(CODE_DIR):
+        if data and (os.path.abspath(root) + os.sep).startswith(data + os.sep):
+            dirs[:] = []
+            continue
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") or d == ".github")
         dirs[:] = [d for d in dirs if d not in ("__pycache__", "node_modules")]
         for f in sorted(files):
@@ -888,8 +911,10 @@ def push_endpoint_ok(url):
         u = urllib.parse.urlsplit(url)
     except ValueError:
         return False
+    if any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        return False
     host = (u.hostname or "").lower()
-    return u.scheme == "https" and any(host == h.lstrip(".") or host.endswith(h) for h in PUSH_HOSTS)
+    return u.scheme == "https" and any(host.endswith(h) if h.startswith(".") else host == h for h in PUSH_HOSTS)
 
 
 def load_subs():
@@ -965,6 +990,11 @@ def check_reminders(now=None):
         rnd = current_round(ws)
         if ws.get("status") != "open" or not rnd or rnd["status"] != "open":
             continue
+        try:
+            if maybe_auto_unseal(ws["id"]):      # a round that filled up during a storage hiccup
+                continue
+        except StoreError:
+            pass
         key = (ws["id"], rnd["n"])
         try:
             opened = datetime.strptime(rnd["opened"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
@@ -1151,9 +1181,10 @@ class Handler(BaseHTTPRequestHandler):
                 if size < 0:
                     raise ValueError("bad chunk")
                 if size == 0:
-                    while self.rfile.readline(1024) not in (b"\r\n", b"\n", b""):
-                        pass          # skip trailers
-                    return out
+                    for _ in range(64):   # skip trailers, at most 64 lines
+                        if self.rfile.readline(1024) in (b"\r\n", b"\n", b""):
+                            return out
+                    raise ValueError("too many trailers")
                 if len(out) + size > limit:
                     raise ValueError("too large")
                 out += self.rfile.read(size)
@@ -1183,9 +1214,11 @@ class Handler(BaseHTTPRequestHandler):
         return out
 
     def client_ip(self):
-        """Railway appends the real client address as the last X-Forwarded-For entry."""
-        xff = self.headers.get("X-Forwarded-For", "")
-        return (xff.split(",")[-1].strip() if xff else "") or self.client_address[0]
+        """Railway's edge sets X-Real-IP to the client's address and replaces any copy the caller sends
+        (docs.railway.com, Public Networking > Specs & Limits). Fallbacks: first X-Forwarded-For entry, peer."""
+        real = (self.headers.get("X-Real-IP") or "").strip()
+        xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        return real or xff or self.client_address[0]
 
     def oauth_error(self, err, desc, code=400):
         self.send(code, {"error": err, "error_description": desc})
@@ -1335,6 +1368,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.authorize_page(p, "Too many wrong passwords. Try again in 15 minutes.")
         if not password_ok(p.get("password")):
             record_fail(self.client_ip())
+            print(f"authorize: wrong password from {self.client_ip()}", file=sys.stderr, flush=True)
             time.sleep(1)
             return self.authorize_page(p, "Wrong password.")
         code = sign({"typ": "code", "cid": hashlib.sha256(p["client_id"].encode()).hexdigest(),
@@ -1423,7 +1457,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def chair_home(self, sess):
         rows = []
-        for ws in sorted(all_ws(), key=lambda w: w.get("created", ""), reverse=True):
+        workshops = all_ws()
+        for ws in sorted(workshops, key=lambda w: w.get("created", ""), reverse=True):
             rnd = current_round(ws)
             state = "closed" if ws.get("status") != "open" else (
                 f"round {rnd['n']} · {rnd['status']}" if rnd else "no rounds")
@@ -1432,7 +1467,7 @@ class Handler(BaseHTTPRequestHandler):
             rows.append(f'<tr><td><a href="/chair/w/{esc(ws["id"])}">{esc(ws["title"])}</a></td>'
                         f'<td class="mono">{esc(ws["id"])}</td><td>{esc(state)}</td></tr>')
         table = ("<table><tr><th>Workshop</th><th>ID</th><th>State</th></tr>" + "".join(rows) + "</table>") if rows else "<p>No workshops yet.</p>"
-        ready = [ws for ws in all_ws() if ws.get("status") == "open" and current_round(ws)
+        ready = [ws for ws in workshops if ws.get("status") == "open" and current_round(ws)
                  and current_round(ws)["status"] == "unsealed"]
         needs = ("<div class='card'><h2>Needs your call<em>.</em></h2><ul>" + "".join(
             f'<li><a href="/chair/w/{esc(w["id"])}"><b>{esc(w["title"])}</b></a> · round {current_round(w)["n"]}</li>'
@@ -1461,10 +1496,7 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
 
     def chair_workshop(self, sess, wid):
         ws, _ = load_ws(wid)
-        try:
-            ensure_files(ws)
-        except StoreError as e:
-            print(f"ensure_files {wid}: {e}", file=sys.stderr, flush=True)
+        ws = heal(ws)
         brief, _ = STORE.get(wpath(wid, "brief.md"))
         rnd = current_round(ws)
         csrf = self.csrf_field(sess)
@@ -1523,7 +1555,7 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
             parts.append(f'<div class="card"><h2>Next round<em>.</em></h2><form method="post" action="/chair/w/{esc(wid)}/next">{csrf}'
                          f'<label>Round {rnd["n"] + 1} prompt / revised draft</label><textarea name="prompt" required></textarea>'
                          f'<button class="go">Open round {rnd["n"] + 1}</button></form></div>')
-        ledger, _ = STORE.get(wpath(wid, "LEDGER.md"))
+        ledger = ledger_md(ws)
         if ledger:
             parts.append(f'<div class="card"><h2>Credit ledger<em>.</em></h2><pre>{esc(ledger)}</pre></div>')
         if ws.get("status") == "open":
@@ -1538,6 +1570,7 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
                 return self.chair_login_page("Too many wrong passwords. Try again in 15 minutes.")
             if not password_ok(f.get("password")):
                 record_fail(self.client_ip())
+                print(f"chair: wrong password from {self.client_ip()}", file=sys.stderr, flush=True)
                 time.sleep(1)
                 return self.chair_login_page("Wrong password.")
             tok = sign({"typ": "chair"}, CHAIR_TTL)
@@ -1552,11 +1585,16 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
         if path == "/chair/logout":
             return self.send(303, b"", "text/plain", headers={
                 "Location": "/chair", "Set-Cookie": "chair=; Path=/chair; Max-Age=0; HttpOnly; SameSite=Strict"})
-        if path == "/chair/push/subscribe":
-            save_subscription(f.get("sub") if isinstance(f.get("sub"), dict) else {})
-            return self.send(200, {"ok": True})
-        if path == "/chair/push/test":
-            return self.send(200, {"sent": notify("neat.adversaries", "Test notification. You're all set.", "/chair", tag="test")})
+        if path in ("/chair/push/subscribe", "/chair/push/test"):
+            try:
+                if path.endswith("subscribe"):
+                    save_subscription(f.get("sub") if isinstance(f.get("sub"), dict) else {})
+                    return self.send(200, {"ok": True})
+                return self.send(200, {"sent": notify("neat.adversaries", "Test notification. You're all set.", "/chair", tag="test")})
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
+            except StoreError as e:
+                return self.send(502, {"error": f"Storage error ({e.status}). Try again in a minute."})
         try:
             if path == "/chair/create":
                 return self.redirect(f"/chair/w/{chair_create(f)}")
@@ -1593,7 +1631,7 @@ def local_time(stamp):
 
 def next_id(title):
     """Next free number plus a short slug of the title, e.g. 002-v0-1-security-review."""
-    nums = [int(m.group(1)) for w in STORE.listdir("workshops") if (m := re.match(r"^(\d+)-", w))]
+    nums = [int(m.group(1)) for w in STORE.listdir("workshops") if (m := re.match(r"^(\d+)(?:-|$)", w))]
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
     slug = "-".join(slug.split("-")[:5])[:32].strip("-") or "workshop"
     return f"{(max(nums) + 1 if nums else 1):03d}-{slug}"
@@ -1668,7 +1706,9 @@ def chair_manual(wid, f):
         raise ValueError(out.get("error", "Not accepted."))
 
 
-def chair_rule(wid, f):
+def chair_rule(wid, f, then=None):
+    """Record the ruling. With then='next' or 'close', the next round opens (ruling as its prompt)
+    or the workshop closes in the same single save, so a storage hiccup can't leave it half-done."""
     ruling = str(f.get("ruling", "")).strip()
     if not ruling:
         raise ValueError("Write a ruling.")
@@ -1688,8 +1728,15 @@ def chair_rule(wid, f):
         rnd["status"], rnd["ruled"], rnd["ruling"] = "ruled", _now(), ruling
         if entries:
             rnd["ledger"] = [dict(zip(("idea", "originated", "improved", "flaw", "outcome"), e)) for e in entries]
-        save_ws(ws, sha, f"{wid} r{rnd['n']}: ruled")       # the decision is durable from here
-        ensure_files(ws)                                   # RULINGS.md / LEDGER.md derived from it
+        msg = f"{wid} r{rnd['n']}: ruled"
+        if then == "next":
+            ws["rounds"].append({"n": rnd["n"] + 1, "status": "open", "opened": _now(), "prompt": ruling})
+            msg += f", round {rnd['n'] + 1} open"
+        elif then == "close":
+            ws["status"], ws["closed"] = "closed", _now()
+            msg += ", closed"
+        save_ws(ws, sha, msg)                              # the decision is durable from here
+    heal(ws)                                               # RULINGS.md / LEDGER.md; never raises
 
 
 def chair_next(wid, f):
@@ -1707,10 +1754,7 @@ def chair_next(wid, f):
 
 def chair_decide(wid, f):
     """One box: the ruling. 'next' also opens the next round with the ruling as its prompt."""
-    chair_rule(wid, f)
-    if f.get("then") == "close":
-        return chair_close(wid, f)
-    chair_next(wid, {"prompt": str(f.get("ruling", "")).strip()})
+    chair_rule(wid, f, then="close" if f.get("then") == "close" else "next")
 
 
 def chair_close(wid, f):

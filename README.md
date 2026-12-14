@@ -24,7 +24,7 @@ Joe approved. Python standard library, plus `cryptography` for push notification
    round N" opens the next round; "Rule and close" ends the workshop. Credit-ledger lines
    (`idea | originated | improved | flaw caught by | outcome`) are optional, under the box.
 
-Only Joe's rulings go to Remote Brain. This server never touches Remote Brain.
+Joe creates, rules, advances and closes; the server unseals a round on its own only when every participant has submitted (Joe can also unseal early). Only Joe's rulings go to Remote Brain. This server never touches Remote Brain.
 
 ## The chair app
 
