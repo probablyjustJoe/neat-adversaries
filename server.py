@@ -105,7 +105,6 @@ DEFAULT_SOURCES = {
     "gemini": ["remote-brain"],
 }
 SOURCE_LABELS = {"remote-brain": "Remote Brain", "archive": "Conversation History (archive)"}
-ALWAYS_CITABLE = {"public", "repo", "workshop"}
 SOURCE_TYPES = {"remote-brain", "archive", "public", "repo", "workshop", "private"}
 VERDICTS = ("keep", "revise", "kill", "replace")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,47}$")
@@ -261,8 +260,8 @@ def all_ws():
         if ID_RE.match(wid):
             try:
                 out.append(load_ws(wid)[0])
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"skipping workshop {wid}: {e}", file=sys.stderr, flush=True)
     return out
 
 
@@ -371,16 +370,20 @@ def validate(sub, ws):
     }
 
 
-def render_sub(who, s):
+def render_sub(who, s, chair=False):
     out = [f"### {who}"]
     if s["move"] == "pass":
         out.append(f"**Pass.** {s['reason']}")
         return "\n".join(out)
     out.append(f"**Verdict:** {s['verdict']}")
     out.append(f"**Strongest attack:** {s['strongest_attack']}")
-    if s["facts"]:
+    shown = [f for f in s["facts"] if chair or f["source_type"] != "private"]
+    held = len(s["facts"]) - len(shown)
+    if shown:
         out.append("**Facts:**")
-        out += [f"- {f['claim']} — _{f['source_type']}: {f['source']}_" for f in s["facts"]]
+        out += [f"- {f['claim']} — _{f['source_type']}: {f['source']}_" for f in shown]
+    if held:
+        out.append(f"_{held} chair-only pointer{'s' if held > 1 else ''} withheld (ask Joe)._")
     if s["hypotheses"]:
         out.append("**Hypotheses:**")
         out += [f"- {h['claim']} — _test: {h['test']}_" for h in s["hypotheses"]]
@@ -406,7 +409,9 @@ def submitters(ws, n):
     return sorted(x[:-5] for x in names if x.endswith(".json") and x[:-5] in ws["participants"])
 
 
-def build_digest(ws, rnd):
+def build_digest(ws, rnd, chair=False):
+    """The round's digest. The shared copy (DIGEST.md) withholds 'private' chair-only pointers;
+    chair=True renders them for Joe's page."""
     n = rnd["n"]
     subs = {p: read_sub(ws["id"], n, p) for p in sorted(ws["participants"])}
     lines = [f"# {ws['title']} — Round {n} digest", "",
@@ -421,7 +426,7 @@ def build_digest(ws, rnd):
             lines.append(f"| **{label}** | " + " | ".join(cell(s[key]) for s in crit.values()) + " |")
         lines.append("")
     for p, s in subs.items():
-        lines.append(render_sub(p, s) if s else f"### {p}\n_No submission._")
+        lines.append(render_sub(p, s, chair) if s else f"### {p}\n_No submission._")
         lines.append("")
     return "\n".join(lines)
 
@@ -446,6 +451,10 @@ def ws_read(who, id):
     ws, _ = load_ws(id)
     if who not in ws["participants"]:
         return {"error": "You're not a participant in this workshop."}
+    try:
+        ensure_files(ws)
+    except StoreError as e:
+        print(f"ensure_files {id}: {e}", file=sys.stderr, flush=True)
     brief, _ = STORE.get(wpath(id, "brief.md"))
     rnd = current_round(ws)
     past = []
@@ -486,12 +495,17 @@ def ws_submit(who, id, round, submission):
     except ValueError as e:
         return {"error": f"Not accepted, fix and resend: {e}", "accepted": False}
     clean.update(participant=who, round=rnd["n"], submitted=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-    try:                                           # ...then lock
-        STORE.put(wpath(id, "rounds", f"r{rnd['n']}", f"{who}.json"),
-                  json.dumps(clean, indent=2, ensure_ascii=False) + "\n",
-                  f"{id} r{rnd['n']}: {who} submitted", create_only=True)
-    except Exists:
-        return {"error": "You already submitted to this round. Submissions are final.", "accepted": False}
+    with _ws_lock:                                 # ...then lock, re-checking under the same lock unseal uses
+        ws, _ = load_ws(id)
+        now = current_round(ws)
+        if not now or now["n"] != rnd["n"] or now["status"] != "open" or ws.get("status") != "open":
+            return {"error": "That round closed before your submission landed. Nothing was saved.", "accepted": False}
+        try:
+            STORE.put(wpath(id, "rounds", f"r{rnd['n']}", f"{who}.json"),
+                      json.dumps(clean, indent=2, ensure_ascii=False) + "\n",
+                      f"{id} r{rnd['n']}: {who} submitted", create_only=True)
+        except Exists:
+            return {"error": "You already submitted to this round. Submissions are final.", "accepted": False}
     if maybe_auto_unseal(id):
         return {"accepted": True, "round": rnd["n"], "unsealed": True,
                 "next": "You were the last one in, so the round is unsealed. Read the digest with ws_read. Joe rules next."}
@@ -513,16 +527,53 @@ def maybe_auto_unseal(wid):
 
 
 def _unseal(ws, sha, rnd, auto=False):
+    """Flip the round to unsealed first (no submission can land after that), then write the
+    digest. If the digest write fails, ensure_files() rewrites it on the next page view or read."""
     wid = ws["id"]
     rnd["status"], rnd["unsealed"] = "unsealed", _now()
     if auto:
         rnd["auto_unsealed"] = True
-    try:
-        STORE.put(wpath(wid, "rounds", f"r{rnd['n']}", "DIGEST.md"), build_digest(ws, rnd),
-                  f"{wid} r{rnd['n']}: digest", create_only=True)
-    except Exists:
-        pass
     save_ws(ws, sha, f"{wid} r{rnd['n']}: unsealed" + (" (everyone in)" if auto else ""))
+    write_if_changed(wpath(wid, "rounds", f"r{rnd['n']}", "DIGEST.md"), build_digest(ws, rnd), f"{wid} r{rnd['n']}: digest")
+
+
+def write_if_changed(path, text, message):
+    old, sha = STORE.get(path)
+    if old != text:
+        STORE.put(path, text, message, sha=sha)
+
+
+def rulings_md(ws):
+    out = f"# {ws['title']} — Joe's rulings\n"
+    for r in ws["rounds"]:
+        if r.get("ruling"):
+            out += f"\n## Round {r['n']} ({local_time(r['ruled'])})\n\n{r['ruling']}\n"
+    return out
+
+
+def ledger_md(ws):
+    rows = [(r["n"], e) for r in ws["rounds"] for e in r.get("ledger", [])]
+    if not rows:
+        return None
+    return ("| Round | Idea | Originated by | Improved by | Flaw caught by | Outcome |\n|---|---|---|---|---|---|\n" +
+            "".join(f"| {n} | " + " | ".join(str(e[k]).replace("|", "/") for k in ("idea", "originated", "improved", "flaw", "outcome")) + " |\n"
+                    for n, e in rows))
+
+
+def ensure_files(ws):
+    """Rebuild the derived files (digests, RULINGS.md, LEDGER.md) from workshop.json if a write
+    was interrupted. workshop.json is the single source of truth; this makes every retry safe."""
+    wid = ws["id"]
+    for r in ws["rounds"]:
+        if r["status"] != "open":
+            p = wpath(wid, "rounds", f"r{r['n']}", "DIGEST.md")
+            if STORE.get(p)[0] is None:
+                STORE.put(p, build_digest(ws, r), f"{wid} r{r['n']}: digest (repaired)")
+    if any(r.get("ruling") for r in ws["rounds"]):
+        write_if_changed(wpath(wid, "RULINGS.md"), rulings_md(ws), f"{wid}: rulings")
+    led = ledger_md(ws)
+    if led:
+        write_if_changed(wpath(wid, "LEDGER.md"), led, f"{wid}: ledger")
 
 
 RO = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
@@ -641,6 +692,8 @@ def verify(token, typ):
 
 def participant_for(uri):
     """The participant an app's redirect address belongs to, or None if it isn't allowed."""
+    if not isinstance(uri, str) or any(ord(c) <= 32 or ord(c) == 127 for c in uri):
+        return None
     try:
         u = urllib.parse.urlsplit(uri)
     except ValueError:
@@ -676,20 +729,25 @@ def client_authenticated(client, client_id, given):
 
 
 _fail_lock = threading.Lock()
-_fails = []
+_fails = {}          # client IP -> recent failure times
 LOCK_WINDOW, LOCK_AFTER = 15 * 60, 8
 
 
-def locked_out():
+def locked_out(ip):
+    """Per-address lockout, so a stranger guessing passwords locks out only themselves."""
     with _fail_lock:
         now = time.time()
-        _fails[:] = [t for t in _fails if now - t < LOCK_WINDOW]
-        return len(_fails) >= LOCK_AFTER
+        for k in list(_fails):
+            _fails[k] = [t for t in _fails[k] if now - t < LOCK_WINDOW]
+            if not _fails[k]:
+                del _fails[k]
+        return len(_fails.get(ip, [])) >= LOCK_AFTER
 
 
-def record_fail():
+def record_fail(ip):
     with _fail_lock:
-        _fails.append(time.time())
+        if len(_fails) < 10000:
+            _fails.setdefault(ip, []).append(time.time())
 
 
 _used, _used_lock = {}, threading.Lock()
@@ -717,6 +775,8 @@ h1,h2,h3{font-family:"Archivo Narrow","Arial Narrow",sans-serif;letter-spacing:-
 a{color:#141410}input,textarea,select{font:inherit;width:100%;box-sizing:border-box;padding:10px;border:2px solid #141410;border-radius:8px;background:#fffdf7;margin:4px 0 12px}
 textarea{min-height:140px}button{font:inherit;font-weight:700;padding:10px 16px;border:2px solid #141410;border-radius:8px;background:#ffd6b9;cursor:pointer}
 button.go{background:#f04b0b;color:#fff}.card{background:#fff;border:2px solid #141410;border-radius:12px;padding:14px 18px;margin:14px 0}
+details.sub{border-top:1px solid #ddd;padding:8px 0}details.sub h3{font-size:1em;margin:12px 0 4px}
+.src{display:block;font-size:.85em;color:#5c5b55}summary{cursor:pointer;padding:6px 0}
 .mono{font-family:ui-monospace,Menlo,monospace;font-size:.85em;letter-spacing:.04em;text-transform:uppercase}
 .ok{color:#1d7a3a;font-weight:700}.wait{color:#8a6d00;font-weight:700}.err{color:#b00020;font-weight:700}
 pre{white-space:pre-wrap;background:#fffdf7;border:1px solid #c1c0b8;border-radius:8px;padding:12px;font:14px/1.45 ui-monospace,Menlo,monospace}
@@ -740,6 +800,65 @@ COPY_JS = ("document.querySelectorAll('.copybtn').forEach(function(b){b.addEvent
            "(navigator.clipboard?navigator.clipboard.writeText(t.value):Promise.reject()).catch(function(){document.execCommand('copy')});"
            "b.textContent='Copied';setTimeout(function(){b.textContent='Copy'},1500)})});")
 COPY_JS_HASH = "sha256-" + base64.b64encode(hashlib.sha256(COPY_JS.encode()).digest()).decode()
+
+
+KEEP_FIELDS = (("brief", "What you wrote"), ("ruling", "Your call"), ("prompt", "Prompt"), ("json", "Submission"))
+
+
+def kept_text(f):
+    """Echo back anything long Joe typed, so a failed or expired form never loses it."""
+    out = ""
+    for k, label in KEEP_FIELDS:
+        v = str(f.get(k, "") or "").strip() if isinstance(f, dict) else ""
+        if v:
+            out += (f'<label>{esc(label)} (not saved yet — copy it)</label>'
+                    f'<textarea class="copy" readonly>{esc(v)}</textarea><button type="button" class="copybtn">Copy</button>')
+    return out
+
+
+VERDICT_COLORS = {"keep": "#2f7d32", "revise": "#8a6d00", "kill": "#b3261e", "replace": "#b3261e"}
+
+
+def results_html(ws, rnd):
+    """A round's results for the chair page, readable on a phone: one card per participant,
+    chair-only pointers included (they're withheld from the shared DIGEST.md)."""
+    n = rnd["n"]
+    subs = {p: read_sub(ws["id"], n, p) for p in sorted(ws["participants"])}
+    head = (f'<p>Unsealed {esc(local_time(rnd.get("unsealed", "")))}'
+            f'{" (everyone was in)" if rnd.get("auto_unsealed") else ""}. '
+            f'{sum(1 for v in subs.values() if v)} of {len(subs)} submitted.</p>')
+    summary = "".join(
+        f'<li><b>{esc(p)}</b>: ' + ("—" if not v else "pass" if v["move"] == "pass" else
+            f'<b style="color:{VERDICT_COLORS.get(v["verdict"], "#141410")}">{esc(v["verdict"])}</b>') + "</li>"
+        for p, v in subs.items())
+    cards = []
+    for p, v in subs.items():
+        if not v:
+            cards.append(f'<details><summary><b>{esc(p)}</b> · no submission</summary></details>')
+            continue
+        if v["move"] == "pass":
+            cards.append(f'<details><summary><b>{esc(p)}</b> · pass</summary><p>{esc(v["reason"])}</p></details>')
+            continue
+        body = [f'<h3>Strongest attack</h3><p>{esc(v["strongest_attack"])}</p>']
+        if v.get("counter_proposal"):
+            body.append(f'<h3>Counter-proposal</h3><p style="white-space:pre-wrap">{esc(v["counter_proposal"])}</p>')
+        if v["facts"]:
+            body.append("<h3>Facts</h3><ul>" + "".join(
+                f'<li>{esc(x["claim"])} <span class="src">{"chair only · " if x["source_type"] == "private" else ""}'
+                f'{esc(x["source_type"])}: {esc(x["source"])}</span></li>' for x in v["facts"]) + "</ul>")
+        if v["hypotheses"]:
+            body.append("<h3>Hypotheses</h3><ul>" + "".join(
+                f'<li>{esc(x["claim"])} <span class="src">test: {esc(x["test"])}</span></li>' for x in v["hypotheses"]) + "</ul>")
+        if v["taste"]:
+            body.append("<h3>Taste</h3><ul>" + "".join(f"<li>{esc(t)}</li>" for t in v["taste"]) + "</ul>")
+        if v.get("show_me_both"):
+            body.append(f'<h3>Asks for “show me both”</h3><p>{esc(v["show_me_both"])}</p>')
+        if v.get("notes"):
+            body.append(f'<h3>Notes</h3><p>{esc(v["notes"])}</p>')
+        cards.append(f'<details class="sub"><summary><b>{esc(p)}</b> · '
+                     f'<b style="color:{VERDICT_COLORS.get(v["verdict"], "#141410")}">{esc(v["verdict"])}</b></summary>'
+                     + "".join(body) + "</details>")
+    return head + f"<ul>{summary}</ul>" + "".join(cards)
 
 
 def page(title, body):
@@ -801,6 +920,8 @@ class Handler(BaseHTTPRequestHandler):
                     size = int(size_line.split(b";")[0].strip() or b"0", 16)
                 except ValueError:
                     raise ValueError("bad chunk")
+                if size < 0:
+                    raise ValueError("bad chunk")
                 if size == 0:
                     while self.rfile.readline(1024) not in (b"\r\n", b"\n", b""):
                         pass          # skip trailers
@@ -809,16 +930,34 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("too large")
                 out += self.rfile.read(size)
                 self.rfile.readline(4)    # CRLF after each chunk
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > limit:
-            raise ValueError("too large")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ValueError("bad length")
+        if n < 0 or n > limit:
+            raise ValueError("bad length" if n < 0 else "too large")
         return self.rfile.read(n) if n else b""
 
     def form(self):
         raw = self.body()
         if "json" in self.headers.get("Content-Type", ""):
-            return json.loads(raw or b"{}")
-        return {k: v[0] if len(v) == 1 else v for k, v in urllib.parse.parse_qs(raw.decode(), keep_blank_values=True).items()}
+            out = json.loads(raw or b"{}")
+            if not isinstance(out, dict):
+                raise ValueError("expected an object")
+            return out
+        try:
+            pairs = urllib.parse.parse_qsl(raw.decode(), keep_blank_values=True)
+        except UnicodeDecodeError:
+            raise ValueError("bad form encoding")
+        out = {}
+        for k, v in pairs:
+            out.setdefault(k, v)           # first value wins; a repeated field never becomes a list
+        return out
+
+    def client_ip(self):
+        """Railway appends the real client address as the last X-Forwarded-For entry."""
+        xff = self.headers.get("X-Forwarded-For", "")
+        return (xff.split(",")[-1].strip() if xff else "") or self.client_address[0]
 
     def oauth_error(self, err, desc, code=400):
         self.send(code, {"error": err, "error_description": desc})
@@ -834,7 +973,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/health":
             self.send(200, {"ok": True, "version": SERVER_VERSION,
-                            "store": "local" if DATA_DIR else "github", "data_repo": None if DATA_DIR else DATA_REPO,
+                            "store": "local" if DATA_DIR else "github", 
                             "github_token_set": bool(GITHUB_TOKEN)})
         elif path.startswith("/.well-known/oauth-protected-resource"):
             self.send(200, {"resource": RESOURCE, "authorization_servers": [PUBLIC_URL],
@@ -873,8 +1012,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.chair_post(path)
             else:
                 self.send(404, {"error": "not found"})
-        except (ValueError, json.JSONDecodeError):
-            self.send(400, {"error": "bad request"})
+        except (ValueError, json.JSONDecodeError, TypeError, AttributeError):
+            self.close_connection = True          # don't reuse a connection whose body we may not have read
+            self.send(400, {"error": "bad request"}, headers={"Connection": "close"})
 
     # ---- MCP
     def mcp(self):
@@ -948,7 +1088,8 @@ class Handler(BaseHTTPRequestHandler):
         keep = ["client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method",
                 "state", "scope", "resource"]
         hidden = "".join(f'<input type="hidden" name="{k}" value="{esc(p[k])}">' for k in keep if p.get(k))
-        host = urllib.parse.urlsplit(p["redirect_uri"]).hostname
+        u = urllib.parse.urlsplit(p["redirect_uri"])
+        host = u.hostname + (u.path if (u.hostname or "").endswith(".googleusercontent.com") else "")
         self.html(AUTH_PAGE.format(css=CSS, who=esc(who), host=esc(f"{client['name']} · {host}"), hidden=hidden,
                                    error=f'<p class="err">{esc(error)}</p>' if error else ""))
 
@@ -957,10 +1098,10 @@ class Handler(BaseHTTPRequestHandler):
         client, who, err = self._check_authz(p)
         if err:
             return self.html(f"<p>{esc(err)}</p>", 400)
-        if locked_out():
+        if locked_out(self.client_ip()):
             return self.authorize_page(p, "Too many wrong passwords. Try again in 15 minutes.")
         if not password_ok(p.get("password")):
-            record_fail()
+            record_fail(self.client_ip())
             time.sleep(1)
             return self.authorize_page(p, "Wrong password.")
         code = sign({"typ": "code", "cid": hashlib.sha256(p["client_id"].encode()).hexdigest(),
@@ -1017,9 +1158,10 @@ class Handler(BaseHTTPRequestHandler):
                 return verify(v, "chair")
         return None
 
-    def chair_login_page(self, error=""):
+    def chair_login_page(self, error="", keep=""):
         self.html(page("Chair sign-in", f'<h1>neat.adversaries<em>.</em></h1>'
                        f'{f"<p class=err>{esc(error)}</p>" if error else ""}'
+                       + (f"<p class=err>You were signed out, so that didn't save.</p>{keep}" if keep else "") +
                        f'<form method="post" action="/chair/login"><input type="password" name="password" '
                        f'placeholder="Owner password" autofocus required><button class="go">Sign in</button></form>'))
 
@@ -1042,6 +1184,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.chair_workshop(sess, m.group(1))
         except ValueError as e:
             return self.html(page("Not found", f"<p class=err>{esc(e)}</p>"), 404)
+        except StoreError as e:
+            return self.html(page("Storage error", f"<p class=err>Storage error ({e.status}): {esc(e)}. Reload in a minute.</p>"), 502)
         self.send(404, {"error": "not found"})
 
     def chair_home(self, sess):
@@ -1075,6 +1219,10 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
 
     def chair_workshop(self, sess, wid):
         ws, _ = load_ws(wid)
+        try:
+            ensure_files(ws)
+        except StoreError as e:
+            print(f"ensure_files {wid}: {e}", file=sys.stderr, flush=True)
         brief, _ = STORE.get(wpath(wid, "brief.md"))
         rnd = current_round(ws)
         csrf = self.csrf_field(sess)
@@ -1114,8 +1262,7 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
                             f'{{"move": "critique", "verdict": "revise", "strongest_attack": "", "facts": [], "hypotheses": [], "taste": [], "counter_proposal": ""}}'
                             f'</textarea><button>Lock it in</button></form></details>')
             else:
-                d, _ = STORE.get(wpath(wid, "rounds", f"r{n}", "DIGEST.md"))
-                block.append(f'<details open><summary>Digest</summary><pre>{esc(d)}</pre></details>')
+                block.append(results_html(ws, r))
                 if r.get("ruling"):
                     block.append(f'<h3>Your ruling</h3><pre>{esc(r["ruling"])}</pre>')
                 elif ws.get("status") == "open":
@@ -1145,21 +1292,21 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
     def chair_post(self, path):
         if path == "/chair/login":
             f = self.form()
-            if locked_out():
+            if locked_out(self.client_ip()):
                 return self.chair_login_page("Too many wrong passwords. Try again in 15 minutes.")
             if not password_ok(f.get("password")):
-                record_fail()
+                record_fail(self.client_ip())
                 time.sleep(1)
                 return self.chair_login_page("Wrong password.")
             tok = sign({"typ": "chair"}, CHAIR_TTL)
             cookie = f"chair={tok}; Path=/chair; HttpOnly; SameSite=Strict; Max-Age={CHAIR_TTL}" + ("; Secure" if SECURE_COOKIE else "")
             return self.send(303, b"", "text/plain", headers={"Location": "/chair", "Set-Cookie": cookie})
         sess = self.chair_session()
-        if not sess:
-            return self.chair_login_page()
         f = self.form()
+        if not sess:
+            return self.chair_login_page(keep=kept_text(f))
         if not hmac.compare_digest(str(f.get("csrf", "")), sess["n"]):
-            return self.html(page("Expired", "<p class=err>That form expired. Go back and reload.</p>"), 400)
+            return self.html(page("Expired", "<p class=err>That form expired. Go back and reload.</p>" + kept_text(f)), 400)
         if path == "/chair/logout":
             return self.send(303, b"", "text/plain", headers={
                 "Location": "/chair", "Set-Cookie": "chair=; Path=/chair; Max-Age=0; HttpOnly; SameSite=Strict"})
@@ -1174,9 +1321,10 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
              "close": chair_close, "manual": chair_manual, "decide": chair_decide}[action](wid, f)
             return self.redirect(f"/chair/w/{wid}")
         except ValueError as e:
-            return self.html(page("Problem", f"<p class=err>{esc(e)}</p><p><a href='/chair'>Back to workshops</a></p>"), 400)
+            return self.html(page("Problem", f"<p class=err>{esc(e)}</p>{kept_text(f)}<p><a href='/chair'>Back to workshops</a></p>"), 400)
         except StoreError as e:
-            return self.html(page("Storage error", f"<p class=err>Storage error ({e.status}): {esc(e)}</p>"), 502)
+            return self.html(page("Storage error", f"<p class=err>Storage error ({e.status}): {esc(e)}. "
+                                  f"It's safe to go back and try again.</p>{kept_text(f)}"), 502)
 
 
 # ---------------------------------------------------------------- chair actions
@@ -1242,7 +1390,8 @@ def chair_create(f):
     with _ws_lock:
         if STORE.get(wpath(wid, "workshop.json"))[0] is not None:
             raise ValueError(f"Workshop {wid} already exists.")
-        STORE.put(wpath(wid, "brief.md"), brief + "\n", f"{wid}: brief", create_only=True)
+        _, bsha = STORE.get(wpath(wid, "brief.md"))      # left over from an interrupted create?
+        STORE.put(wpath(wid, "brief.md"), brief + "\n", f"{wid}: brief", sha=bsha)
         ws = {"id": wid, "title": title, "created": _now(), "status": "open", "participants": people,
               "rounds": [{"n": 1, "status": "open", "opened": _now(), "prompt": prompt}]}
         STORE.put(wpath(wid, "workshop.json"), json.dumps(ws, indent=2, ensure_ascii=False) + "\n",
@@ -1254,7 +1403,7 @@ def chair_unseal(wid, f):
     with _ws_lock:
         ws, sha = load_ws(wid)
         rnd = current_round(ws)
-        if not rnd or rnd["status"] != "open":
+        if ws.get("status") != "open" or not rnd or rnd["status"] != "open":
             raise ValueError("No open round to unseal.")
         _unseal(ws, sha, rnd)
 
@@ -1287,22 +1436,13 @@ def chair_rule(wid, f):
     with _ws_lock:
         ws, sha = load_ws(wid)
         rnd = current_round(ws)
-        if not rnd or rnd["status"] != "unsealed" or str(rnd["n"]) != str(f.get("n")):
+        if ws.get("status") != "open" or not rnd or rnd["status"] != "unsealed" or str(rnd["n"]) != str(f.get("n")):
             raise ValueError("Rule on the latest unsealed round.")
         rnd["status"], rnd["ruled"], rnd["ruling"] = "ruled", _now(), ruling
         if entries:
             rnd["ledger"] = [dict(zip(("idea", "originated", "improved", "flaw", "outcome"), e)) for e in entries]
-        text, lsha = STORE.get(wpath(wid, "LEDGER.md"))
-        if entries:
-            if text is None:
-                text = ("| Round | Idea | Originated by | Improved by | Flaw caught by | Outcome |\n"
-                        "|---|---|---|---|---|---|\n")
-            text += "".join(f"| {rnd['n']} | " + " | ".join(c.replace("|", "/") for c in e) + " |\n" for e in entries)
-            STORE.put(wpath(wid, "LEDGER.md"), text, f"{wid} r{rnd['n']}: ledger", sha=lsha)
-        rtext, rsha = STORE.get(wpath(wid, "RULINGS.md"))
-        rtext = (rtext or f"# {ws['title']} — Joe's rulings\n") + f"\n## Round {rnd['n']} ({local_time(rnd['ruled'])})\n\n{ruling}\n"
-        STORE.put(wpath(wid, "RULINGS.md"), rtext, f"{wid} r{rnd['n']}: ruling", sha=rsha)
-        save_ws(ws, sha, f"{wid} r{rnd['n']}: ruled")
+        save_ws(ws, sha, f"{wid} r{rnd['n']}: ruled")       # the decision is durable from here
+        ensure_files(ws)                                   # RULINGS.md / LEDGER.md derived from it
 
 
 def chair_next(wid, f):

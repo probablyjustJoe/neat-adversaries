@@ -115,3 +115,5 @@ python3 tests/test_e2e.py --github   # records through a stand-in GitHub content
 ```
 Both walk a whole workshop: three sign-ins, the seal, rejected-then-fixed submissions, the
 citation rule, unsealing, digest, ruling, ledger, a mixed room with a fresh model, and closing.
+`tests/test_failures.py` injects storage failures mid-unseal, mid-ruling and mid-create, races a
+submission against Unseal, and checks that chair-only pointers stay out of the shared digest.

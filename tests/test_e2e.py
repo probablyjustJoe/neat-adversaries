@@ -39,7 +39,7 @@ def req(method, path, body=None, headers=None, form=False):
     data = None
     if body is not None:
         if form:
-            data = urllib.parse.urlencode(body).encode()
+            data = urllib.parse.urlencode(body, doseq=True).encode()
             h["Content-Type"] = "application/x-www-form-urlencoded"
         else:
             data = json.dumps(body).encode()
@@ -280,6 +280,24 @@ def run():
     check(s == 303 and rd["current_round"]["round"] == 3 and rd["current_round"]["prompt"] == "Now try the ending twice."
           and rd["earlier_rounds"][1]["ruling"] == "Now try the ending twice.",
           "one box: the ruling is recorded and becomes round 3's prompt")
+
+    # --- input edge cases and lockout (workshop 002 findings)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c.putrequest("POST", "/chair/login"); c.putheader("Content-Length", "-1"); c.endheaders()
+    r = c.getresponse(); r.read(); c.close()
+    check(r.status == 400, "negative Content-Length is refused, not read to the end")
+    s, _, page = req("POST", "/chair/login", {"password": ["a", "b"]}, {"X-Forwarded-For": "9.9.9.9"}, form=True)
+    check(s == 200 and "Wrong password" in page, "a repeated form field is handled, not a crash")
+    for _ in range(8):
+        req("POST", "/chair/login", {"password": "nope"}, {"X-Forwarded-For": "7.7.7.7"}, form=True)
+    s, _, page = req("POST", "/chair/login", {"password": PASSWORD}, {"X-Forwarded-For": "7.7.7.7"}, form=True)
+    check("Too many" in page, "eight wrong passwords lock out that address")
+    s, h, _ = req("POST", "/chair/login", {"password": PASSWORD}, {"X-Forwarded-For": "8.8.8.8"}, form=True)
+    check(s == 303, "Joe can still sign in from his own address")
+    s, _, page = chair.post("/chair/create", {"brief": "MY-LONG-BRIEF-TEXT", "csrf": "stale"}, csrf=False)
+    check(s == 400 and "MY-LONG-BRIEF-TEXT" in page, "an expired form shows back what Joe typed")
+    s, _, body = req("GET", "/health")
+    check("data_repo" not in body, "/health doesn't name the data repo")
 
     # --- one-box start: just the brief
     s, h, _ = chair.post("/chair/create", {"brief": "# Stress test the chair page\n\nBreak it if you can."})
