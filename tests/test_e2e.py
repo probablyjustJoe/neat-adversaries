@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""End-to-end test: runs server.py on a local folder and walks a whole workshop.
+
+    python3 tests/test_e2e.py            # records in a temporary local folder
+    python3 tests/test_e2e.py --github   # records through a stand-in GitHub contents API
+
+Standard library only. Uses fake app hosts (chatgpt.test, claude.test, gemini.test) so the
+sign-in flow runs exactly as in production without contacting anyone.
+"""
+import base64
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SERVER = os.path.join(HERE, "..", "server.py")
+PORT = 18765
+PASSWORD = "correct horse battery staple"
+FAILS = []
+
+
+def check(cond, label):
+    print(("PASS " if cond else "FAIL ") + label)
+    if not cond:
+        FAILS.append(label)
+
+
+def req(method, path, body=None, headers=None, form=False):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    h = dict(headers or {})
+    data = None
+    if body is not None:
+        if form:
+            data = urllib.parse.urlencode(body).encode()
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+        else:
+            data = json.dumps(body).encode()
+            h["Content-Type"] = "application/json"
+    c.request(method, path, data, h)
+    r = c.getresponse()
+    out = r.status, dict(r.getheaders()), r.read().decode()
+    c.close()
+    return out
+
+
+def sign_in(who):
+    ru = f"https://{who}.test/cb"
+    s, _, b = req("POST", "/register", {"redirect_uris": [ru], "client_name": who})
+    assert s == 201, b
+    cid = json.loads(b)["client_id"]
+    verifier = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    params = {"client_id": cid, "redirect_uri": ru, "response_type": "code",
+              "code_challenge": challenge, "code_challenge_method": "S256", "state": "xyz"}
+    s, _, page = req("GET", "/authorize?" + urllib.parse.urlencode(params))
+    assert s == 200 and f"as <b>{who}</b>" in page, page[:300]
+    s, h, _ = req("POST", "/authorize", dict(params, password=PASSWORD), form=True)
+    assert s == 302, s
+    code = urllib.parse.parse_qs(urllib.parse.urlsplit(h["Location"]).query)["code"][0]
+    s, _, b = req("POST", "/token", {"grant_type": "authorization_code", "code": code, "redirect_uri": ru,
+                                     "client_id": cid, "code_verifier": verifier}, form=True)
+    assert s == 200, b
+    return json.loads(b)["access_token"]
+
+
+def call(tok, name, args):
+    s, _, b = req("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": name, "arguments": args}},
+                  {"Authorization": f"Bearer {tok}"})
+    assert s == 200, (s, b)
+    res = json.loads(b)["result"]
+    return json.loads(res["content"][0]["text"]) if not res["content"][0]["text"].startswith("Error") else {"error": res["content"][0]["text"]}
+
+
+class Chair:
+    def __init__(self):
+        s, h, _ = req("POST", "/chair/login", {"password": PASSWORD}, form=True)
+        assert s == 303, s
+        self.cookie = h["Set-Cookie"].split(";")[0]
+        s, _, page = self.get("/chair")
+        self.csrf = re.search(r'name="csrf" value="([^"]+)"', page).group(1)
+
+    def get(self, path):
+        return req("GET", path, headers={"Cookie": self.cookie})
+
+    def post(self, path, fields, csrf=True):
+        f = dict(fields)
+        if csrf:
+            f["csrf"] = self.csrf
+        return req("POST", path, f, {"Cookie": self.cookie}, form=True)
+
+
+def main():
+    env = dict(os.environ, OWNER_PASSWORD=PASSWORD, SECRET_KEY=secrets.token_hex(32),
+               PORT=str(PORT), PUBLIC_URL=f"http://127.0.0.1:{PORT}",
+               PARTICIPANT_HOSTS="chatgpt.test=chatgpt,claude.test=claude,gemini.test=gemini")
+    fake = None
+    if "--github" in sys.argv:
+        print("Store: fake GitHub contents API")
+        fake = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_github.py"), str(PORT + 1)])
+        env.update(GITHUB_TOKEN="test-token", GITHUB_API=f"http://127.0.0.1:{PORT + 1}")
+        env.pop("DATA_DIR", None)
+        time.sleep(0.5)
+    else:
+        print("Store: local folder")
+        env["DATA_DIR"] = tempfile.mkdtemp(prefix="adv-")
+    proc = subprocess.Popen([sys.executable, SERVER], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        for _ in range(50):
+            try:
+                if req("GET", "/health")[0] == 200:
+                    break
+            except OSError:
+                time.sleep(0.1)
+        run()
+    finally:
+        proc.terminate()
+        proc.wait()
+        if fake:
+            fake.terminate()
+            fake.wait()
+    print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nAll checks passed.")
+    sys.exit(1 if FAILS else 0)
+
+
+def run():
+    # --- sign-in
+    s, _, b = req("POST", "/register", {"redirect_uris": ["https://evil.example/cb"]})
+    check(s == 400, "register refuses an unknown redirect host")
+    s, _, _ = req("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    check(s == 401, "MCP refuses calls without a token")
+    tok = {w: sign_in(w) for w in ("chatgpt", "claude", "gemini")}
+    check(all(tok.values()), "all three models sign in and get tokens")
+
+    # --- chair
+    s, _, page = req("POST", "/chair/login", {"password": "wrong"}, form=True)
+    check("Wrong password" in page, "chair sign-in refuses a wrong password")
+    chair = Chair()
+    s, _, page = chair.post("/chair/create", {"title": "t"}, csrf=False)
+    check(s == 400 and "expired" in page, "chair forms need the CSRF field")
+    s, h, page = chair.post("/chair/create", {
+        "title": "Remote Brain film", "id": "001-film", "brief": "Make a 60-second film.",
+        "prompt": "Draft 01: three desks, one chair.",
+        "p_chatgpt": "on", "src_chatgpt": "remote-brain,archive",
+        "p_claude": "on", "src_claude": "remote-brain,archive",
+        "p_gemini": "on", "src_gemini": "remote-brain"})
+    check(s == 303 and h.get("Location") == "/chair/w/001-film", "chair creates a workshop and opens round 1")
+
+    # --- list / read
+    lst = call(tok["gemini"], "ws_list", {})
+    check(lst["you_are"] == "gemini" and lst["workshops"][0]["id"] == "001-film", "ws_list shows the workshop, identity from sign-in")
+    rd = call(tok["gemini"], "ws_read", {"id": "001-film"})
+    check("Conversation History (archive): NOT everyone" in rd["citation_rules"] and "missing: gemini" in rd["citation_rules"],
+          "room rules: archive is ask-the-chair because Gemini can't reach it")
+    check("Remote Brain: everyone here can reach it" in rd["citation_rules"], "room rules: Remote Brain is quotable")
+
+    # --- submit: validate before lock
+    r = call(tok["gemini"], "ws_submit", {"id": "001-film", "round": 1,
+                                          "submission": {"move": "critique", "verdict": "revise"}})
+    check(r.get("accepted") is False and "strongest_attack" in r["error"], "missing strongest_attack is rejected")
+    r = call(tok["gemini"], "ws_submit", {"id": "001-film", "round": 1, "submission": {
+        "move": "critique", "verdict": "revise", "strongest_attack": "GEMINI-SECRET-ATTACK <script>x</script>",
+        "counter_proposal": "Cut Act IV."}})
+    check(r.get("accepted") is True, "Gemini's fixed submission is accepted after a rejection")
+    r = call(tok["gemini"], "ws_submit", {"id": "001-film", "round": 1, "submission": {"move": "pass", "reason": "again"}})
+    check(r.get("accepted") is False and "already submitted" in r["error"], "a second submission is refused (final)")
+
+    r = call(tok["claude"], "ws_submit", {"id": "001-film", "round": 1, "submission": {
+        "move": "critique", "verdict": "keep", "strongest_attack": "x",
+        "facts": [{"claim": "Joe said X", "source_type": "archive", "source": "conv 6af4"}]}})
+    check(r.get("accepted") is False and "ask the chair" in r["error"], "citing the archive in a room with Gemini is rejected")
+    r = call(tok["claude"], "ws_submit", {"id": "001-film", "round": 1, "submission": {
+        "move": "critique", "verdict": "kill", "strongest_attack": "CLAUDE-ATTACK",
+        "facts": [{"claim": "The line isn't Joe's", "source_type": "private", "source": "archive, ask the chair"},
+                  {"claim": "Remote Brain says no ending", "source_type": "remote-brain", "source": "active/projects/jj-game.md"}],
+        "hypotheses": [{"claim": "Viewers won't parse a game rule on mute", "test": "Show 3 people with sound off"}]}})
+    check(r.get("accepted") is True, "kill without a counter-proposal is fine; private pointer and Remote Brain cite accepted")
+    r = call(tok["claude"], "ws_submit", {"id": "001-film", "round": 1, "submission": {
+        "move": "critique", "verdict": "revise", "strongest_attack": "y"}})
+    check(r.get("accepted") is False, "Claude can't overwrite its own submission")
+
+    # --- the seal
+    rd = call(tok["chatgpt"], "ws_read", {"id": "001-film"})
+    blob = json.dumps(rd)
+    check("GEMINI-SECRET-ATTACK" not in blob and "CLAUDE-ATTACK" not in blob, "sealed: ChatGPT can't see peers' work")
+    check("submitted" not in json.dumps(rd["current_round"]).replace("your_submission", ""),
+          "sealed: ChatGPT can't tell who has submitted")
+    check(rd["current_round"]["your_submission"] is None, "ChatGPT sees its own (empty) submission state")
+    r = call(tok["chatgpt"], "ws_submit", {"id": "001-film", "round": 1, "submission": {"move": "pass"}})
+    check(r.get("accepted") is False and "reason" in r["error"], "Pass without a reason is rejected")
+    r = call(tok["chatgpt"], "ws_submit", {"id": "001-film", "round": 1,
+                                           "submission": {"move": "pass", "reason": "Agree with the cut."}})
+    check(r.get("accepted") is True, "Pass with a one-line reason is accepted")
+    r = call(tok["chatgpt"], "ws_submit", {"id": "001-film", "round": 2, "submission": {"move": "pass", "reason": "x"}})
+    check("isn't open" in r.get("error", ""), "submitting to the wrong round is refused")
+
+    # --- chair page while sealed, then unseal
+    s, _, page = chair.get("/chair/w/001-film")
+    check(page.count("submitted</span>") == 3, "chair sees all three submitted")
+    s, _, _ = chair.post("/chair/w/001-film/unseal", {})
+    check(s == 303, "chair unseals round 1")
+    s, _, page = chair.get("/chair/w/001-film")
+    check("GEMINI-SECRET-ATTACK" in page and "<script>x</script>" not in page and "&lt;script&gt;" in page,
+          "digest is on the chair page, with model text escaped")
+    rd = call(tok["chatgpt"], "ws_read", {"id": "001-film"})
+    dig = rd["earlier_rounds"][0]["digest"]
+    check("GEMINI-SECRET-ATTACK" in dig and "CLAUDE-ATTACK" in dig and "Agree with the cut" in dig,
+          "after unsealing everyone reads the digest")
+    check("| **Verdict** |" in dig, "digest has the side-by-side table")
+    r = call(tok["gemini"], "ws_submit", {"id": "001-film", "round": 1, "submission": {"move": "pass", "reason": "late"}})
+    check("No round is open" in r.get("error", ""), "no submissions after unsealing")
+
+    # --- rule, ledger, next round
+    s, _, page = chair.post("/chair/w/001-film/next", {"prompt": "too early"})
+    check(s == 400, "can't open round 2 before ruling")
+    s, _, page = chair.post("/chair/w/001-film/rule", {"n": "1", "ruling": "Cut Act IV. Keep the swap.",
+                                                      "ledger": "Swap as climax | claude | chatgpt | gemini | kept\nbad line | x"})
+    check(s == 400 and "5 parts" in page, "malformed ledger line is rejected")
+    s, _, _ = chair.post("/chair/w/001-film/rule", {"n": "1", "ruling": "Cut Act IV. Keep the swap.",
+                                                   "ledger": "Swap as climax | claude | chatgpt | gemini | kept"})
+    check(s == 303, "chair records a ruling with a ledger line")
+    s, _, page = chair.get("/chair/w/001-film")
+    check("Swap as climax" in page and "Cut Act IV. Keep the swap." in page, "ruling and ledger show on the chair page")
+    s, _, _ = chair.post("/chair/w/001-film/next", {"prompt": "Draft 02"})
+    check(s == 303, "chair opens round 2")
+    rd = call(tok["claude"], "ws_read", {"id": "001-film"})
+    check(rd["current_round"]["round"] == 2 and rd["earlier_rounds"][0]["ruling"].startswith("Cut Act IV"),
+          "round 2 is open and round 1's ruling is visible to participants")
+
+    # --- a fresh participant changes the room rules
+    s, _, _ = chair.post("/chair/create", {"title": "Mixed", "id": "002-mixed", "brief": "b", "prompt": "p",
+                                           "p_claude": "on", "src_claude": "remote-brain,archive", "extra": "fresh"})
+    rd = call(tok["claude"], "ws_read", {"id": "002-mixed"})
+    check("Remote Brain: NOT everyone" in rd["citation_rules"], "with a fresh model, Remote Brain becomes ask-the-chair")
+    r = call(tok["claude"], "ws_submit", {"id": "002-mixed", "round": 1, "submission": {
+        "move": "critique", "verdict": "keep", "strongest_attack": "x",
+        "facts": [{"claim": "c", "source_type": "remote-brain", "source": "memory/profile.md"}]}})
+    check(r.get("accepted") is False, "Remote Brain citation refused in a mixed room")
+    s, _, page = chair.post("/chair/w/002-mixed/manual", {"who": "fresh", "json": json.dumps(
+        {"move": "critique", "verdict": "replace", "strongest_attack": "outsider view", "counter_proposal": "z"})})
+    check(s == 303, "chair enters the fresh model's submission by hand")
+    r = call(tok["gemini"], "ws_read", {"id": "002-mixed"})
+    check("not a participant" in r.get("error", ""), "a model not invited can't read the workshop")
+    s, _, _ = chair.post("/chair/w/002-mixed/close", {})
+    lst = call(tok["claude"], "ws_list", {})
+    check(all(w["id"] != "002-mixed" for w in lst["workshops"]), "closed workshops drop off ws_list")
+
+
+if __name__ == "__main__":
+    main()
