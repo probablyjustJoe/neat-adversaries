@@ -5,7 +5,7 @@ independently. Nobody sees anyone else's work until everyone is in (or Joe unsea
 survives, and a credit ledger records who originated, improved or broke each idea.
 
 v0.1, built Dec 14, 2026 from the spec ChatGPT, Claude and Gemini argued out over three rounds and
-Joe approved. Python standard library only.
+Joe approved. Python standard library, plus `cryptography` for push notifications.
 
 ## How a workshop runs
 
@@ -25,6 +25,20 @@ Joe approved. Python standard library only.
    (`idea | originated | improved | flaw caught by | outcome`) are optional, under the box.
 
 Only Joe's rulings go to Remote Brain. This server never touches Remote Brain.
+
+## The chair app
+
+`/chair` installs as a home-screen app: in Safari, Share → Add to Home Screen, then open it from the
+icon and tap **Turn on notifications** (iPhone needs iOS 16.4+ and the home-screen app for this).
+You get a notification when a round unseals because everyone is in, and one reminder when a round
+has been open 3 hours (`REMIND_AFTER_HOURS`) with someone missing. The VAPID key is derived from
+`SECRET_KEY`; phone subscriptions live in the data repo at `push/subscriptions.json`. The chair
+sign-in lasts 30 days.
+
+## Deploys
+
+Railway auto-deploys pushes to `main` with **Wait for CI** on: `.github/workflows/tests.yml` runs the
+tests first, and a failing push is skipped while the previous version keeps running.
 
 ## Rules the server enforces
 

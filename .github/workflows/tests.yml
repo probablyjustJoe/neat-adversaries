@@ -1,0 +1,19 @@
+# Railway waits for this to pass before it auto-deploys a push to main ("Wait for CI").
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python tests/test_e2e.py
+      - run: python tests/test_e2e.py --github
+      - run: python tests/test_failures.py

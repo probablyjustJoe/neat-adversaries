@@ -131,6 +131,77 @@ for _ in range(8):
     S.record_fail("6.6.6.6")
 check(S.locked_out("6.6.6.6") and not S.locked_out("1.2.3.4"), "wrong passwords from one address don't lock out another")
 
+# 8. Push notifications: encrypted the way a phone expects (RFC 8291), signed with VAPID (RFC 8292)
+from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature  # noqa: E402
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
+import base64 as B, hashlib as H, hmac as M, time as T  # noqa: E402
+
+phone = ec.generate_private_key(ec.SECP256R1())
+phone_pub = phone.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+auth = os.urandom(16)
+b64 = lambda b: B.urlsafe_b64encode(b).rstrip(b"=").decode()
+S.save_subscription({"endpoint": "https://web.push.apple.com/QPHONE", "keys": {"p256dh": b64(phone_pub), "auth": b64(auth)}})
+S.save_subscription({"endpoint": "https://web.push.apple.com/QGONE", "keys": {"p256dh": b64(phone_pub), "auth": b64(auth)}})
+sent = []
+
+
+def fake_post(endpoint, body, headers):
+    sent.append((endpoint, body, headers))
+    return 410 if endpoint.endswith("QGONE") else 201
+S._post_push = fake_post
+
+
+def phone_decrypt(body):
+    salt, rs, idlen = body[:16], int.from_bytes(body[16:20], "big"), body[20]
+    as_pub, ct = body[21:21 + idlen], body[21 + idlen:]
+    shared = phone.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), as_pub))
+    hk = lambda salt, ikm, info, n: M.new(M.new(salt, ikm, H.sha256).digest(), info + b"\x01", H.sha256).digest()[:n]
+    ikm = hk(auth, shared, b"WebPush: info\x00" + phone_pub + as_pub, 32)
+    pt = AESGCM(hk(salt, ikm, b"Content-Encoding: aes128gcm\x00", 16)).decrypt(hk(salt, ikm, b"Content-Encoding: nonce\x00", 12), ct, None)
+    assert rs == 4096 and pt.endswith(b"\x02")
+    return json.loads(pt[:-1])
+
+
+n = S.notify("Hello", "Body text", "/chair/w/x", tag="t")
+endpoint, body, headers = sent[0]
+msg = phone_decrypt(body)
+check(n == 1 and msg == {"title": "Hello", "body": "Body text", "url": "/chair/w/x", "tag": "t"},
+      "a notification decrypts on the phone side to exactly what was sent")
+tok = headers["Authorization"].split("t=")[1].split(",")[0]
+k = headers["Authorization"].split("k=")[1]
+h64, c64, sig = tok.split(".")
+claims = json.loads(B.urlsafe_b64decode(c64 + "=="))
+pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), B.urlsafe_b64decode(k + "=="))
+raw = B.urlsafe_b64decode(sig + "==")
+try:
+    pub.verify(encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")),
+               f"{h64}.{c64}".encode(), ec.ECDSA(hashes.SHA256()))
+    ok = True
+except Exception:
+    ok = False
+check(ok and claims["aud"] == "https://web.push.apple.com" and claims["exp"] > T.time() and claims["sub"],
+      "VAPID signature verifies, with the push service as audience")
+check(headers["Content-Encoding"] == "aes128gcm" and headers["TTL"] and k == S.vapid_public(), "push headers are what Apple expects")
+check([x["endpoint"] for x in S.load_subs()[0]] == ["https://web.push.apple.com/QPHONE"], "a phone that's gone (410) is dropped")
+
+# 9. The last submission sends "everyone's in"; a stale round sends one reminder
+sent.clear()
+wid = make("notify", ("chatgpt", "claude"))
+sub("chatgpt", wid)
+sub("claude", wid)
+T.sleep(0.5)
+check(any("everyone's in" in phone_decrypt(b)["title"] for _, b, _ in sent), "last one in sends an \"everyone's in\" notification")
+sent.clear()
+wid = make("stale", ("chatgpt", "gemini"))
+sub("chatgpt", wid)
+later = T.time() + 4 * 3600
+S.check_reminders(later)
+S.check_reminders(later + 900)
+msgs = [m for m in (phone_decrypt(b) for _, b, _ in sent) if m["url"] == f"/chair/w/{wid}"]
+check(len(msgs) == 1 and "waiting on gemini" in msgs[0]["title"], "a round open 3+ hours sends exactly one reminder naming who's missing")
+
 print()
 print(f"{len(FAILS)} failure(s)" if FAILS else "All checks passed.")
 sys.exit(1 if FAILS else 0)

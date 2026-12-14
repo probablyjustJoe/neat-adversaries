@@ -63,13 +63,13 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SERVER_NAME = "neat-adversaries"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL = "2025-06-18"
 
 ACCESS_TTL = 3600
 REFRESH_TTL = 90 * 24 * 3600
 CODE_TTL = 300
-CHAIR_TTL = 12 * 3600
+CHAIR_TTL = 30 * 24 * 3600     # the chair app on Joe's phone stays signed in for 30 days
 MAX_BODY = 256 * 1024
 
 OWNER_PASSWORD = os.environ.get("OWNER_PASSWORD", "")
@@ -523,7 +523,9 @@ def maybe_auto_unseal(wid):
         if set(submitters(ws, rnd["n"])) < set(ws["participants"]):
             return False
         _unseal(ws, sha, rnd, auto=True)
-        return True
+    notify_later(f"{ws['title']}: everyone's in", f"Round {rnd['n']} is unsealed and ready for your call.",
+                 f"/chair/w/{wid}", tag=f"ready-{wid}-{rnd['n']}")
+    return True
 
 
 def _unseal(ws, sha, rnd, auto=False):
@@ -768,6 +770,175 @@ def password_ok(given):
     return bool(OWNER_PASSWORD) and hmac.compare_digest((given or "").encode(), OWNER_PASSWORD.encode())
 
 
+# ---------------------------------------------------------------- push notifications (chair app)
+#
+# Web Push (RFC 8030) with VAPID (RFC 8292) and aes128gcm payloads (RFC 8291). Needs the
+# `cryptography` package; without it the server runs and notifications are simply off.
+# The VAPID key is derived from SECRET_KEY, so there is nothing extra to configure.
+
+try:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    PUSH_OK = True
+except ImportError:            # pragma: no cover
+    PUSH_OK = False
+
+SUBS_PATH = "push/subscriptions.json"
+PUSH_HOSTS = (".push.apple.com", "fcm.googleapis.com", ".push.services.mozilla.com", ".notify.windows.com")
+REMIND_AFTER = int(os.environ.get("REMIND_AFTER_HOURS", "3")) * 3600
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_subs_lock = threading.Lock()
+_reminded = set()
+
+
+def vapid_key():
+    d = int.from_bytes(hmac.new(SECRET_KEY, b"neat-adversaries vapid v1", hashlib.sha256).digest(), "big") % (_P256_N - 1) + 1
+    return ec.derive_private_key(d, ec.SECP256R1())
+
+
+def vapid_public():
+    if not PUSH_OK:
+        return ""
+    return _b64(vapid_key().public_key().public_bytes(serialization.Encoding.X962,
+                                                      serialization.PublicFormat.UncompressedPoint))
+
+
+def _hkdf(salt, ikm, info, n):
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    return hmac.new(prk, info + b"\x01", hashlib.sha256).digest()[:n]
+
+
+def push_encrypt(payload, p256dh, auth):
+    """RFC 8291 aes128gcm, one record."""
+    ua_pub, secret = _unb64(p256dh), _unb64(auth)
+    ua_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_pub)
+    eph = ec.generate_private_key(ec.SECP256R1())
+    as_pub = eph.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    ikm = _hkdf(secret, eph.exchange(ec.ECDH(), ua_key), b"WebPush: info\x00" + ua_pub + as_pub, 32)
+    salt = os.urandom(16)
+    cek = _hkdf(salt, ikm, b"Content-Encoding: aes128gcm\x00", 16)
+    nonce = _hkdf(salt, ikm, b"Content-Encoding: nonce\x00", 12)
+    return salt + (4096).to_bytes(4, "big") + bytes([len(as_pub)]) + as_pub + AESGCM(cek).encrypt(nonce, payload + b"\x02", None)
+
+
+def vapid_header(endpoint):
+    u = urllib.parse.urlsplit(endpoint)
+    seg = lambda o: _b64(json.dumps(o, separators=(",", ":")).encode())
+    signing = seg({"typ": "JWT", "alg": "ES256"}) + "." + seg(
+        {"aud": f"{u.scheme}://{u.netloc}", "exp": int(time.time()) + 12 * 3600,
+         "sub": PUBLIC_URL if PUBLIC_URL.startswith("https://") else "mailto:chair@neat.industries"})
+    r, s_ = decode_dss_signature(vapid_key().sign(signing.encode(), ec.ECDSA(hashes.SHA256())))
+    return f"vapid t={signing}.{_b64(r.to_bytes(32, 'big') + s_.to_bytes(32, 'big'))}, k={vapid_public()}"
+
+
+def push_endpoint_ok(url):
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    return u.scheme == "https" and any(host == h.lstrip(".") or host.endswith(h) for h in PUSH_HOSTS)
+
+
+def load_subs():
+    text, sha = STORE.get(SUBS_PATH)
+    return (json.loads(text) if text else []), sha
+
+
+def save_subscription(sub):
+    ep, keys = sub.get("endpoint"), sub.get("keys") or {}
+    if not (isinstance(ep, str) and push_endpoint_ok(ep) and keys.get("p256dh") and keys.get("auth")):
+        raise ValueError("That isn't a browser push subscription.")
+    with _subs_lock:
+        subs, sha = load_subs()
+        subs = [x for x in subs if x["endpoint"] != ep]
+        subs.append({"endpoint": ep, "p256dh": str(keys["p256dh"]), "auth": str(keys["auth"]), "added": _now()})
+        STORE.put(SUBS_PATH, json.dumps(subs, indent=2) + "\n", "push: device added", sha=sha)
+
+
+def _post_push(endpoint, body, headers):
+    """Returns the HTTP status. Separate so tests can capture pushes."""
+    rq = urllib.request.Request(endpoint, data=body, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(rq, timeout=15) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def notify(title, body, url="/chair", tag=None):
+    """Send a notification to every subscribed device. Never raises."""
+    if not PUSH_OK:
+        return 0
+    try:
+        subs, _ = load_subs()
+    except Exception as e:
+        print(f"push: can't load subscriptions: {e}", file=sys.stderr, flush=True)
+        return 0
+    payload = json.dumps({"title": title, "body": body, "url": url, "tag": tag or url}).encode()
+    sent, gone = 0, []
+    for x in subs:
+        try:
+            st = _post_push(x["endpoint"], push_encrypt(payload, x["p256dh"], x["auth"]), {
+                "Authorization": vapid_header(x["endpoint"]), "Content-Encoding": "aes128gcm",
+                "Content-Type": "application/octet-stream", "TTL": "86400", "Urgency": "high"})
+            if st in (404, 410):
+                gone.append(x["endpoint"])
+            elif 200 <= st < 300:
+                sent += 1
+            else:
+                print(f"push: {urllib.parse.urlsplit(x['endpoint']).hostname} said {st}", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"push failed: {e}", file=sys.stderr, flush=True)
+    if gone:
+        try:
+            with _subs_lock:
+                cur, sha = load_subs()
+                STORE.put(SUBS_PATH, json.dumps([x for x in cur if x["endpoint"] not in gone], indent=2) + "\n",
+                          "push: removed expired device", sha=sha)
+        except Exception as e:
+            print(f"push: cleanup failed: {e}", file=sys.stderr, flush=True)
+    return sent
+
+
+def notify_later(*a, **k):
+    threading.Thread(target=notify, args=a, kwargs=k, daemon=True).start()
+
+
+def check_reminders(now=None):
+    """Remind Joe once per round when it's been open REMIND_AFTER with someone still missing."""
+    now = now or time.time()
+    from datetime import datetime, timezone
+    for ws in all_ws():
+        rnd = current_round(ws)
+        if ws.get("status") != "open" or not rnd or rnd["status"] != "open":
+            continue
+        key = (ws["id"], rnd["n"])
+        try:
+            opened = datetime.strptime(rnd["opened"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        except (KeyError, ValueError):
+            continue
+        if key in _reminded or now - opened < REMIND_AFTER:
+            continue
+        missing = sorted(set(ws["participants"]) - set(submitters(ws, rnd["n"])))
+        if missing:
+            _reminded.add(key)
+            notify(f"{ws['title']}: waiting on {', '.join(missing)}",
+                   f"Round {rnd['n']} has been open {int((now - opened) // 3600)} hours. Paste the nudge to {', '.join(missing)}.",
+                   f"/chair/w/{ws['id']}", tag=f"remind-{ws['id']}-{rnd['n']}")
+
+
+def reminder_loop():
+    while True:
+        time.sleep(15 * 60)
+        try:
+            check_reminders()
+        except Exception as e:
+            print(f"reminders: {e}", file=sys.stderr, flush=True)
+
+
 # ---------------------------------------------------------------- pages
 
 CSS = """body{font:16px/1.45 -apple-system,system-ui,sans-serif;max-width:980px;margin:0 auto;padding:22px;color:#141410;background:#f6f5ef}
@@ -795,11 +966,17 @@ def esc(s):
     return html.escape(str(s if s is not None else ""), quote=True)
 
 
-COPY_JS = ("document.querySelectorAll('.copybtn').forEach(function(b){b.addEventListener('click',function(){"
-           "var t=b.previousElementSibling;t.select();"
-           "(navigator.clipboard?navigator.clipboard.writeText(t.value):Promise.reject()).catch(function(){document.execCommand('copy')});"
-           "b.textContent='Copied';setTimeout(function(){b.textContent='Copy'},1500)})});")
-COPY_JS_HASH = "sha256-" + base64.b64encode(hashlib.sha256(COPY_JS.encode()).digest()).decode()
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+STATIC = {   # public path -> (file, content type)
+    "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
+    "/chair/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/chair/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/chair/icon-180.png": ("icon-180.png", "image/png"),
+    "/chair/icon-192.png": ("icon-192.png", "image/png"),
+    "/chair/icon-512.png": ("icon-512.png", "image/png"),
+    "/chair/icon-maskable-512.png": ("icon-maskable-512.png", "image/png"),
+    "/apple-touch-icon.png": ("icon-180.png", "image/png"),
+}
 
 
 KEEP_FIELDS = (("brief", "What you wrote"), ("ruling", "Your call"), ("prompt", "Prompt"), ("json", "Submission"))
@@ -862,9 +1039,10 @@ def results_html(ws, rnd):
 
 
 def page(title, body):
-    if 'class="copybtn"' in body:
-        body += f"<script>{COPY_JS}</script>"
-    return (f'<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    return (f'<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+            f'<link rel="manifest" href="/chair/manifest.webmanifest"><link rel="apple-touch-icon" href="/chair/icon-180.png">'
+            f'<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="adversaries">'
+            f'<meta name="theme-color" content="#141410"><script src="/chair/app.js" defer></script>'
             f'<title>{esc(title)}</title><style>{CSS}</style></head><body>'
             f'<p class="mono"><a href="/chair">neat.adversaries</a> · chair</p>{body}</body></html>')
 
@@ -898,7 +1076,7 @@ class Handler(BaseHTTPRequestHandler):
             # chatgpt.com, Google). Browsers apply form-action to that redirect, so only the
             # chair pages get form-action 'self'.
             fa = "" if self.path.startswith("/authorize") else "form-action 'self'; "
-            self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; script-src '{COPY_JS_HASH}'; {fa}frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; connect-src 'self'; {fa}frame-ancestors 'none'")
             self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
@@ -992,6 +1170,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send(405, {"error": "Use POST"}, headers={"Allow": "POST"})
         elif path == "/" :
             self.send(302, b"", "text/plain", headers={"Location": "/chair"})
+        elif path in STATIC:
+            name, ctype = STATIC[path]
+            with open(os.path.join(STATIC_DIR, name), "rb") as fh:
+                data = fh.read()
+            self.send(200, data, ctype, headers={"Cache-Control": "no-cache" if name.endswith((".js", ".webmanifest")) else "max-age=86400"})
         elif path.startswith("/chair"):
             self.chair_get(path)
         else:
@@ -1199,10 +1382,19 @@ class Handler(BaseHTTPRequestHandler):
             rows.append(f'<tr><td><a href="/chair/w/{esc(ws["id"])}">{esc(ws["title"])}</a></td>'
                         f'<td class="mono">{esc(ws["id"])}</td><td>{esc(state)}</td></tr>')
         table = ("<table><tr><th>Workshop</th><th>ID</th><th>State</th></tr>" + "".join(rows) + "</table>") if rows else "<p>No workshops yet.</p>"
+        ready = [ws for ws in all_ws() if ws.get("status") == "open" and current_round(ws)
+                 and current_round(ws)["status"] == "unsealed"]
+        needs = ("<div class='card'><h2>Needs your call<em>.</em></h2><ul>" + "".join(
+            f'<li><a href="/chair/w/{esc(w["id"])}"><b>{esc(w["title"])}</b></a> · round {current_round(w)["n"]}</li>'
+            for w in ready) + "</ul></div>") if ready else ""
+        push = (f'<div class="card" id="push" data-key="{esc(vapid_public())}" data-csrf="{esc(sess["n"])}">'
+                f'<p id="push-status">Get a notification when a round is ready for your call.</p>'
+                f'<button type="button" class="go" id="push-on">Turn on notifications</button> '
+                f'<button type="button" id="push-test" hidden>Send a test</button></div>') if PUSH_OK else ""
         boxes = "".join(
             f'<div><label><input type="checkbox" name="p_{n}" checked style="width:auto"> {n}</label>'
             f'<input name="src_{n}" value="{esc(",".join(s))}"></div>' for n, s in DEFAULT_SOURCES.items())
-        self.html(page("neat.adversaries", f"""<h1>Workshops<em>.</em></h1>{table}
+        self.html(page("neat.adversaries", f"""{needs}<h1>Workshops<em>.</em></h1>{table}
 <div class="card"><h2>New workshop<em>.</em></h2><form method="post" action="/chair/create">{self.csrf_field(sess)}
 <label>What should they work on? <span style="font-weight:400">(first line becomes the title)</span></label>
 <textarea name="brief" required placeholder="Adversarial test of the server&#10;&#10;Find the weakest parts of ..."></textarea>
@@ -1215,7 +1407,7 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
 <label>Fresh or other participants (comma-separated names, no sources; you enter their submissions by hand)</label>
 <input name="extra" placeholder="fresh"></details>
 <button class="go">Start</button></form></div>
-<form method="post" action="/chair/logout">{self.csrf_field(sess)}<button>Sign out</button></form>"""))
+{push}<form method="post" action="/chair/logout">{self.csrf_field(sess)}<button>Sign out</button></form>"""))
 
     def chair_workshop(self, sess, wid):
         ws, _ = load_ws(wid)
@@ -1310,6 +1502,11 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
         if path == "/chair/logout":
             return self.send(303, b"", "text/plain", headers={
                 "Location": "/chair", "Set-Cookie": "chair=; Path=/chair; Max-Age=0; HttpOnly; SameSite=Strict"})
+        if path == "/chair/push/subscribe":
+            save_subscription(f.get("sub") if isinstance(f.get("sub"), dict) else {})
+            return self.send(200, {"ok": True})
+        if path == "/chair/push/test":
+            return self.send(200, {"sent": notify("neat.adversaries", "Test notification. You're all set.", "/chair", tag="test")})
         try:
             if path == "/chair/create":
                 return self.redirect(f"/chair/w/{chair_create(f)}")
@@ -1481,6 +1678,10 @@ def main():
     port = int(os.environ.get("PORT", "8080"))
     print(f"{SERVER_NAME} {SERVER_VERSION} on :{port} public={PUBLIC_URL} "
           f"store={'local:' + DATA_DIR if DATA_DIR else 'github:' + DATA_REPO}", flush=True)
+    if PUSH_OK:
+        threading.Thread(target=reminder_loop, daemon=True).start()
+    else:
+        print("push notifications off: install the cryptography package", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
 

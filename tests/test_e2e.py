@@ -46,7 +46,7 @@ def req(method, path, body=None, headers=None, form=False):
             h["Content-Type"] = "application/json"
     c.request(method, path, data, h)
     r = c.getresponse()
-    out = r.status, dict(r.getheaders()), r.read().decode()
+    out = r.status, dict(r.getheaders()), r.read().decode(errors="replace")
     c.close()
     return out
 
@@ -234,9 +234,8 @@ def run():
     check(page.count("submitted</span>") == 2 and page.count("waiting</span>") == 1, "chair sees two in, one waiting")
     check("Check neat.adversaries workshop 001-film and submit your part of round 1." in page and 'class="copybtn"' in page,
           "chair page has a ready-to-copy nudge prompt")
-    m = re.search(r"<script>(.*?)</script>", page, re.S)
-    want = "sha256-" + base64.b64encode(hashlib.sha256(m.group(1).encode()).digest()).decode() if m else "none"
-    check(m and f"script-src '{want}'" in hh.get("Content-Security-Policy", ""), "copy button script is allowed by its CSP hash, nothing else")
+    check("<script>" not in page and '<script src="/chair/app.js"' in page and "script-src 'self'" in hh.get("Content-Security-Policy", ""),
+          "no inline scripts; the page loads app.js from the server only")
     check("GEMINI-SECRET-ATTACK" not in page, "still sealed with one missing")
 
     r = call(tok["chatgpt"], "ws_submit", {"id": "001-film", "round": 1,
@@ -298,6 +297,22 @@ def run():
     check(s == 400 and "MY-LONG-BRIEF-TEXT" in page, "an expired form shows back what Joe typed")
     s, _, body = req("GET", "/health")
     check("data_repo" not in body, "/health doesn't name the data repo")
+
+    # --- chair app: installable, notifications
+    for path, ctype in (("/chair/manifest.webmanifest", "manifest+json"), ("/sw.js", "javascript"),
+                        ("/chair/app.js", "javascript"), ("/chair/icon-180.png", "image/png"), ("/apple-touch-icon.png", "image/png")):
+        s, h, _ = req("GET", path)
+        check(s == 200 and ctype in h.get("Content-Type", ""), f"{path} is served without signing in")
+    s, _, page = chair.get("/chair")
+    check('id="push"' in page and 'rel="manifest"' in page and "apple-touch-icon" in page, "chair home is installable and offers notifications")
+    sub = {"endpoint": "https://web.push.apple.com/QTEST", "keys": {"p256dh": "x", "auth": "y"}}
+    s, _, _ = chair.post("/chair/push/subscribe", {"sub": json.dumps(sub)}, csrf=False)
+    check(s == 400, "subscribing needs the CSRF token")
+    s, _, _ = req("POST", "/chair/push/subscribe", {"csrf": chair.csrf, "sub": {"endpoint": "https://evil.example/x", "keys": {"p256dh": "x", "auth": "y"}}},
+                  {"Cookie": chair.cookie})
+    check(s == 400, "a push endpoint that isn't a real push service is refused")
+    s, _, body = req("POST", "/chair/push/subscribe", {"csrf": chair.csrf, "sub": sub}, {"Cookie": chair.cookie})
+    check(s == 200 and json.loads(body).get("ok"), "the chair app can register a phone for notifications")
 
     # --- one-box start: just the brief
     s, h, _ = chair.post("/chair/create", {"brief": "# Stress test the chair page\n\nBreak it if you can."})
