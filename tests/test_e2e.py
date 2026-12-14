@@ -80,6 +80,35 @@ def call(tok, name, args):
     return json.loads(res["content"][0]["text"]) if not res["content"][0]["text"].startswith("Error") else {"error": res["content"][0]["text"]}
 
 
+def chunked_call(tok):
+    """Two chunked POSTs on one keep-alive connection, the way Gemini sends them."""
+    import socket
+    body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                       "params": {"name": "ws_list", "arguments": {}}}).encode()
+    def one():
+        mid = len(body) // 2
+        chunks = b"".join(b"%x\r\n%s\r\n" % (len(c), c) for c in (body[:mid], body[mid:])) + b"0\r\n\r\n"
+        return (b"POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + tok.encode() +
+                b"\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks)
+    s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+    f = s.makefile("rb")
+    ok = True
+    for _ in range(2):
+        s.sendall(one())
+        status = f.readline()
+        headers = {}
+        while True:
+            line = f.readline().strip()
+            if not line:
+                break
+            k, _, v = line.decode().partition(":")
+            headers[k.strip().lower()] = v.strip()
+        data = f.read(int(headers.get("content-length", 0)))
+        ok = ok and b" 200 " in status and b'you_are' in data and b"gemini" in data
+    s.close()
+    return ok
+
+
 class Chair:
     def __init__(self):
         s, h, _ = req("POST", "/chair/login", {"password": PASSWORD}, form=True)
@@ -139,6 +168,7 @@ def run():
     check(s == 401, "MCP refuses calls without a token")
     tok = {w: sign_in(w) for w in ("chatgpt", "claude", "gemini")}
     check(all(tok.values()), "all three models sign in and get tokens")
+    check(chunked_call(tok["gemini"]), "chunked request bodies (how Gemini sends them) work, twice on one connection")
 
     # --- chair
     s, _, page = req("POST", "/chair/login", {"password": "wrong"}, form=True)

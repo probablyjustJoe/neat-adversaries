@@ -753,6 +753,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send(code, body, "text/html; charset=utf-8", headers)
 
     def body(self, limit=MAX_BODY):
+        # Gemini sends request bodies with Transfer-Encoding: chunked (no Content-Length).
+        # Same handling as the Gemini RB server.
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            out = b""
+            while True:
+                size_line = self.rfile.readline(64)
+                try:
+                    size = int(size_line.split(b";")[0].strip() or b"0", 16)
+                except ValueError:
+                    raise ValueError("bad chunk")
+                if size == 0:
+                    while self.rfile.readline(1024) not in (b"\r\n", b"\n", b""):
+                        pass          # skip trailers
+                    return out
+                if len(out) + size > limit:
+                    raise ValueError("too large")
+                out += self.rfile.read(size)
+                self.rfile.readline(4)    # CRLF after each chunk
         n = int(self.headers.get("Content-Length") or 0)
         if n > limit:
             raise ValueError("too large")
