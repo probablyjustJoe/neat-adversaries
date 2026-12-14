@@ -737,7 +737,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id")
         else:
             self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+            # The sign-in form must be allowed to redirect to the app's callback (claude.ai,
+            # chatgpt.com, Google). Browsers apply form-action to that redirect, so only the
+            # chair pages get form-action 'self'.
+            fa = "" if self.path.startswith("/authorize") else "form-action 'self'; "
+            self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; {fa}frame-ancestors 'none'")
             self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
