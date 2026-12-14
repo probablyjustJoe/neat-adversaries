@@ -326,7 +326,14 @@ def run():
               "params": {"name": "ws_source", "arguments": {"path": "server.py", "start": 1, "lines": 5}}}),
               {"Authorization": f"Bearer {tok['gemini']}", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
     raw = c.getresponse().read().decode(); c.close()
-    check("lines 1-5 of" in raw and "Next page" in raw and "    1  " in raw, "ws_source pages through server.py with line numbers")
+    check("lines 1-5 of" in raw and "Next page" in raw and "    1  " in raw, "ws_source pages when asked")
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+              "params": {"name": "ws_source", "arguments": {"path": "server.py"}}}),
+              {"Authorization": f"Bearer {tok['gemini']}", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    raw = c.getresponse().read().decode(); c.close()
+    head = json.loads(raw)["result"]["content"][0]["text"].split("\n", 1)[0]
+    check(head.endswith("End of file.") and "lines 1-" in head, f"ws_source returns all of server.py in one call by default ({head})")
     r = call(tok["gemini"], "ws_source", {"path": "../../etc/passwd"})
     check("No such file" in r.get("error", ""), "ws_source refuses anything outside the code")
 
@@ -367,6 +374,10 @@ def run():
           "ws_file returns the image itself, byte for byte, as MCP image content")
     res = call_raw(tok["claude"], "ws_file", {"id": "poster-review", "name": "notes.md"})
     check("lines 1-2 of 2" in res["content"][0]["text"] and "    2  line two" in res["content"][0]["text"], "ws_file returns text with line numbers")
+    res = call_raw(tok["gemini"], "ws_file", {"id": "poster-review"})
+    kinds = [c["type"] for c in res["content"]]
+    check(kinds.count("image") == 1 and any("line two" in c.get("text", "") for c in res["content"]),
+          "ws_file with no name returns every attachment in one call")
     r = call(tok["claude"], "ws_file", {"id": "poster-review", "name": "../workshop.json"})
     check("No attachment" in r.get("error", ""), "ws_file only opens listed attachments")
     s, h, body = chair.get("/chair/w/poster-review/f/My-Poster-final.png")

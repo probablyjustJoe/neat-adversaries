@@ -585,7 +585,7 @@ def ws_read(who, id):
     if ws.get("files"):
         out["attachments"] = [{"name": x["name"], "kind": x["kind"], "size": x["size"], "round": x["round"]}
                               for x in ws["files"]]
-        out["attachments_note"] = ("Joe attached these. Open each with ws_file(id, name) before submitting. "
+        out["attachments_note"] = ("Joe attached these. Open them all at once with ws_file(id) before submitting. "
                                    "If you can't see an image, say so in your submission; don't guess what it shows. "
                                    "Cite them as source_type 'workshop' with the file name.")
     if rnd:
@@ -737,11 +737,30 @@ def source_files():
     return out
 
 
-def ws_file(who, id, name, start=1, lines=400):
-    """An attachment: images as MCP image content, text paged with line numbers. Returns MCP content."""
+ALL_FILES_CAP = 15 * 1024 * 1024     # bytes returned by one "all attachments" call
+
+
+def ws_file(who, id, name="", start=1, lines=5000):
+    """An attachment: images as MCP image content, text with line numbers. No name: all of them at once."""
     ws, _ = load_ws(id)
     if who not in ws["participants"]:
         return None, {"error": "You're not a participant in this workshop."}
+    if not name:
+        files = ws.get("files", [])
+        if not files:
+            return None, {"error": "This workshop has no attachments."}
+        content, used, left = [], 0, []
+        for x in files:
+            if used + x["size"] > ALL_FILES_CAP:
+                left.append(x["name"])
+                continue
+            part, err = ws_file(who, id, x["name"])
+            if part:
+                content += part
+                used += x["size"]
+        if left:
+            content.append({"type": "text", "text": "Too big to send together; open these one at a time: " + ", ".join(left)})
+        return content, None
     entry = next((x for x in ws.get("files", []) if x["name"] == name), None)
     if not entry:
         names = ", ".join(x["name"] for x in ws.get("files", [])) or "none"
@@ -754,14 +773,14 @@ def ws_file(who, id, name, start=1, lines=400):
                  "If this image doesn't come through for you, say so in your submission."},
                 {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": entry["type"]}], None
     text = data.decode("utf-8", "replace").splitlines()
-    start, lines = max(1, int(start or 1)), max(1, min(int(lines or 400), 800))
+    start, lines = max(1, int(start or 1)), max(1, min(int(lines or 5000), 5000))
     end = min(len(text), start + lines - 1)
     more = f" Next page: ws_file(id='{id}', name='{name}', start={end + 1})." if end < len(text) else " End of file."
     body = "\n".join(f"{i:5d}  {text[i - 1]}" for i in range(start, end + 1))
     return [{"type": "text", "text": f"{name} — lines {start}-{end} of {len(text)}.{more}\n\n{body}"}], None
 
 
-def ws_source(who, path="", start=1, lines=400):
+def ws_source(who, path="", start=1, lines=5000):
     """This server's own code, exactly the version running now (for reviews of neat.adversaries itself)."""
     commit = os.environ.get("RAILWAY_GIT_COMMIT_SHA", "")[:7] or "local"
     files = source_files()
@@ -773,7 +792,7 @@ def ws_source(who, path="", start=1, lines=400):
     with open(os.path.join(CODE_DIR, path), encoding="utf-8") as fh:
         text = fh.read().splitlines()
     start = max(1, int(start or 1))
-    lines = max(1, min(int(lines or 400), 800))
+    lines = max(1, min(int(lines or 5000), 5000))
     end = min(len(text), start + lines - 1)
     body = "\n".join(f"{i:5d}  {text[i - 1]}" for i in range(start, end + 1))
     more = f" Next page: ws_source(path='{path}', start={end + 1})." if end < len(text) else " End of file."
@@ -792,16 +811,18 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
      "annotations": RO},
     {"name": "ws_file",
-     "description": ("Open a file Joe attached to a workshop (ws_read lists them under 'attachments'). Images come "
-                     "back as images; text and code come back with line numbers, in pages of up to 800 lines."),
+     "description": ("Open the files Joe attached to a workshop (ws_read lists them under 'attachments'). Leave "
+                     "name out to get every attachment in one call (preferred). Images come back as images; text "
+                     "and code come back whole, with line numbers."),
      "inputSchema": {"type": "object", "properties": {
          "id": {"type": "string"}, "name": {"type": "string"}, "start": {"type": "integer"}, "lines": {"type": "integer"}},
-         "required": ["id", "name"]},
+         "required": ["id"]},
      "annotations": RO},
     {"name": "ws_source",
      "description": ("Read the neat.adversaries server's own source code, exactly the version running now "
                      "(server.py, README.md, tests/...). Use it when a workshop reviews this server and you "
-                     "can't fetch GitHub. No path lists the files; long files come in pages of up to 800 lines."),
+                     "can't fetch GitHub. No path lists the files. A path returns the whole file in one call "
+                     "(leave start and lines out) — please don't page through it."),
      "inputSchema": {"type": "object", "properties": {
          "path": {"type": "string"}, "start": {"type": "integer"}, "lines": {"type": "integer"}}},
      "annotations": RO},
@@ -852,14 +873,14 @@ def handle_rpc(msg, who):
             elif name == "ws_file":
                 try:
                     content, out = ws_file(who, str(args.get("id", "")), str(args.get("name", "")),
-                                           int(args.get("start") or 1), int(args.get("lines") or 400))
+                                           int(args.get("start") or 1), int(args.get("lines") or 5000))
                 except (TypeError, ValueError) as e:
                     content, out = None, {"error": str(e) or "start and lines must be numbers."}
                 if content:
                     return {"jsonrpc": "2.0", "id": mid, "result": {"content": content, "isError": False}}
             elif name == "ws_source":
                 try:
-                    out = ws_source(who, str(args.get("path") or ""), int(args.get("start") or 1), int(args.get("lines") or 400))
+                    out = ws_source(who, str(args.get("path") or ""), int(args.get("start") or 1), int(args.get("lines") or 5000))
                 except (TypeError, ValueError):
                     out = {"error": "start and lines must be numbers."}
                 if "text" in out:
