@@ -265,23 +265,29 @@ def run():
     check(rd["current_round"]["round"] == 2 and rd["earlier_rounds"][0]["ruling"].startswith("Cut Act IV"),
           "round 2 is open and round 1's ruling is visible to participants")
 
+    # --- automatic IDs
+    s, h, _ = chair.post("/chair/create", {"title": "neat.adversaries v0.1 — security and design review", "id": "",
+                                           "brief": "b", "prompt": "p", "p_gemini": "on", "src_gemini": "remote-brain"})
+    check(s == 303 and h.get("Location") == "/chair/w/002-neat-adversaries-v0-1-security",
+          f"blank ID gets the next number and a slug ({h.get('Location')})")
+
     # --- a fresh participant changes the room rules
-    s, _, _ = chair.post("/chair/create", {"title": "Mixed", "id": "002-mixed", "brief": "b", "prompt": "p",
+    s, _, _ = chair.post("/chair/create", {"title": "Mixed", "id": "003-mixed", "brief": "b", "prompt": "p",
                                            "p_claude": "on", "src_claude": "remote-brain,archive", "extra": "fresh"})
-    rd = call(tok["claude"], "ws_read", {"id": "002-mixed"})
+    rd = call(tok["claude"], "ws_read", {"id": "003-mixed"})
     check("Remote Brain: NOT everyone" in rd["citation_rules"], "with a fresh model, Remote Brain becomes ask-the-chair")
-    r = call(tok["claude"], "ws_submit", {"id": "002-mixed", "round": 1, "submission": {
+    r = call(tok["claude"], "ws_submit", {"id": "003-mixed", "round": 1, "submission": {
         "move": "critique", "verdict": "keep", "strongest_attack": "x",
         "facts": [{"claim": "c", "source_type": "remote-brain", "source": "memory/profile.md"}]}})
     check(r.get("accepted") is False, "Remote Brain citation refused in a mixed room")
-    s, _, page = chair.post("/chair/w/002-mixed/manual", {"who": "fresh", "json": json.dumps(
+    s, _, page = chair.post("/chair/w/003-mixed/manual", {"who": "fresh", "json": json.dumps(
         {"move": "critique", "verdict": "replace", "strongest_attack": "outsider view", "counter_proposal": "z"})})
     check(s == 303, "chair enters the fresh model's submission by hand")
-    r = call(tok["gemini"], "ws_read", {"id": "002-mixed"})
+    r = call(tok["gemini"], "ws_read", {"id": "003-mixed"})
     check("not a participant" in r.get("error", ""), "a model not invited can't read the workshop")
-    s, _, _ = chair.post("/chair/w/002-mixed/close", {})
+    s, _, _ = chair.post("/chair/w/003-mixed/close", {})
     lst = call(tok["claude"], "ws_list", {})
-    check(all(w["id"] != "002-mixed" for w in lst["workshops"]), "closed workshops drop off ws_list")
+    check(all(w["id"] != "003-mixed" for w in lst["workshops"]), "closed workshops drop off ws_list")
 
 
 if __name__ == "__main__":

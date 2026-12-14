@@ -1023,7 +1023,7 @@ class Handler(BaseHTTPRequestHandler):
         self.html(page("neat.adversaries", f"""<h1>Workshops<em>.</em></h1>{table}
 <div class="card"><h2>New workshop<em>.</em></h2><form method="post" action="/chair/create">{self.csrf_field(sess)}
 <label>Title</label><input name="title" required maxlength="120">
-<label>ID</label><input name="id" required pattern="[a-z0-9][a-z0-9-]{{1,47}}" placeholder="001-adversaries-v01">
+<label>ID <span style="font-weight:400">(optional — leave blank to number it automatically)</span></label><input name="id" pattern="[a-z0-9][a-z0-9-]{{1,47}}" placeholder="auto">
 <label>Brief (participants see this, Markdown)</label><textarea name="brief" required></textarea>
 <label>Round 1 prompt / draft</label><textarea name="prompt" required></textarea>
 <p><b>Participants</b> and the sources each can reach (comma-separated: remote-brain, archive). A source is
@@ -1147,11 +1147,19 @@ def local_time(stamp):
         return (stamp or "").replace("T", " ").replace("Z", " UTC")
 
 
+def next_id(title):
+    """Next free number plus a short slug of the title, e.g. 002-v0-1-security-review."""
+    nums = [int(m.group(1)) for w in STORE.listdir("workshops") if (m := re.match(r"^(\d+)-", w))]
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    slug = "-".join(slug.split("-")[:5])[:32].strip("-") or "workshop"
+    return f"{(max(nums) + 1 if nums else 1):03d}-{slug}"
+
+
 def chair_create(f):
-    wid = str(f.get("id", "")).strip().lower()
-    if not ID_RE.match(wid):
-        raise ValueError("ID: lowercase letters, digits and dashes, 2-48 characters.")
     title = str(f.get("title", "")).strip()[:120]
+    wid = str(f.get("id", "")).strip().lower() or next_id(title)
+    if not ID_RE.match(wid):
+        raise ValueError("ID: lowercase letters, digits and dashes, 2-48 characters. Or leave it blank.")
     brief, prompt = str(f.get("brief", "")).strip(), str(f.get("prompt", "")).strip()
     if not (title and brief and prompt):
         raise ValueError("Title, brief and round 1 prompt are all required.")
