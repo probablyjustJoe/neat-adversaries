@@ -71,8 +71,11 @@ Copy it straight into Railway (step 3). Don't paste it into a chat.
 ### 3. Railway service
 In the existing Railway project: **New → GitHub Repo → `probablyjustJoe/neat-adversaries`**.
 
-- **Settings → Source:** turn **off** automatic deploys (deploy by hand, like the other services).
-- **Settings → Networking:** **Generate Domain**.
+- **Settings → Source:** under **Branch connected to production**, click **Disconnect** next to
+  `main` (not the repo's Disconnect). It then reads "Connect Environment to Branch": manual deploys only.
+- **Settings → Deploy:** **Custom Start Command** `python server.py`, **Healthcheck Path** `/health`.
+  Railway ignores `railway.json` for new services (Config as Code is deprecated), so set these by hand.
+- **Settings → Networking:** **Generate Domain** (port `8080` if asked).
 - **Variables:**
 
 | Variable | Value |
