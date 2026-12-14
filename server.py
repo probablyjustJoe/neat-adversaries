@@ -71,6 +71,9 @@ REFRESH_TTL = 90 * 24 * 3600
 CODE_TTL = 300
 CHAIR_TTL = 30 * 24 * 3600     # the chair app on Joe's phone stays signed in for 30 days
 MAX_BODY = 256 * 1024
+MAX_UPLOAD = 30 * 1024 * 1024        # one chair form with attachments
+MAX_FILE = 10 * 1024 * 1024          # one attachment
+MAX_FILES = 12                       # attachments per form
 
 OWNER_PASSWORD = os.environ.get("OWNER_PASSWORD", "")
 SECRET_KEY = os.environ.get("SECRET_KEY", "").encode()
@@ -129,19 +132,19 @@ class Exists(StoreError):
 class GitHubStore:
     """Files in the private data repo, through the GitHub contents API."""
 
-    def _call(self, method, path, body=None):
+    def _call(self, method, path, body=None, raw=False):
         url = f"{GITHUB_API}/repos/{DATA_REPO}/{path}"
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, method=method, headers={
             "Authorization": f"Bearer {GITHUB_TOKEN}",
-            "Accept": "application/vnd.github+json",
+            "Accept": "application/vnd.github.raw" if raw else "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": SERVER_NAME,
             **({"Content-Type": "application/json"} if data else {}),
         })
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
-                return json.loads(r.read() or b"null")
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read() if raw else json.loads(r.read() or b"null")
         except urllib.error.HTTPError as e:
             try:
                 msg = json.loads(e.read()).get("message", "")
@@ -165,9 +168,18 @@ class GitHubStore:
             return None, None
         return base64.b64decode(meta.get("content") or "").decode("utf-8"), meta["sha"]
 
+    def get_bytes(self, path):
+        """Raw bytes (any size up to GitHub's limit) or None."""
+        try:
+            return self._call("GET", f"contents/{self._q(path)}?ref={urllib.parse.quote(DATA_BRANCH)}", raw=True)
+        except StoreError as e:
+            if e.status == 404:
+                return None
+            raise
+
     def put(self, path, text, message, sha=None, create_only=False):
-        body = {"message": message, "branch": DATA_BRANCH,
-                "content": base64.b64encode(text.encode("utf-8")).decode()}
+        data = text if isinstance(text, bytes) else text.encode("utf-8")
+        body = {"message": message, "branch": DATA_BRANCH, "content": base64.b64encode(data).decode()}
         if sha:
             body["sha"] = sha
         try:
@@ -209,21 +221,26 @@ class LocalStore:
         text = open(p, encoding="utf-8").read()
         return text, hashlib.sha1(text.encode()).hexdigest()
 
+    def get_bytes(self, path):
+        p = self._p(path)
+        return open(p, "rb").read() if os.path.isfile(p) else None
+
     def put(self, path, text, message, sha=None, create_only=False):
         p = self._p(path)
+        data = text if isinstance(text, bytes) else text.encode("utf-8")
         with self.lock:
             if os.path.exists(p):
                 if create_only or sha is None:
                     raise Exists()
-                cur = hashlib.sha1(open(p, encoding="utf-8").read().encode()).hexdigest()
+                cur = hashlib.sha1(open(p, "rb").read()).hexdigest()
                 if cur != sha:
                     raise StoreError(409, "file changed")
             elif sha is not None:
                 raise StoreError(409, "file vanished")
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "w", encoding="utf-8") as f:
-                f.write(text)
-        return hashlib.sha1(text.encode()).hexdigest()
+            with open(p, "wb") as f:
+                f.write(data)
+        return hashlib.sha1(data).hexdigest()
 
     def listdir(self, path):
         p = self._p(path) if path else self.root
@@ -238,6 +255,102 @@ _ws_lock = threading.Lock()   # serializes read-modify-write of workshop.json
 
 def wpath(wid, *parts):
     return "/".join(["workshops", wid, *parts])
+
+
+IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif"}
+TEXT_EXT = (".txt", ".md", ".py", ".js", ".ts", ".json", ".csv", ".tsv", ".html", ".css", ".yml", ".yaml",
+            ".toml", ".xml", ".svg", ".sh", ".sql", ".log", ".ini", ".cfg", ".c", ".h", ".swift", ".kt", ".java")
+
+
+def file_kind(name):
+    ext = os.path.splitext(name.lower())[1]
+    if ext in IMAGE_TYPES:
+        return "image", IMAGE_TYPES[ext]
+    if ext in TEXT_EXT:
+        return "text", "text/plain; charset=utf-8"
+    return None, None
+
+
+def clean_name(name):
+    base = os.path.basename((name or "").replace("\\", "/")).strip()
+    stem, ext = os.path.splitext(base)
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-.")[:60] or "file"
+    return stem + ext.lower()
+
+
+def check_uploads(uploads):
+    """Refuse bad attachments before anything is written."""
+    uploads = [(n, b) for n, b in uploads if b]
+    if len(uploads) > MAX_FILES:
+        raise ValueError(f"Attach at most {MAX_FILES} files at a time.")
+    for name, data in uploads:
+        name = clean_name(name)
+        kind, _ = file_kind(name)
+        if not kind:
+            raise ValueError(f"{name}: attach images (JPEG, PNG, WebP, GIF) or text and code files. "
+                             "For a PDF, attach screenshots of the pages.")
+        if len(data) > MAX_FILE:
+            raise ValueError(f"{name} is over {MAX_FILE // (1024 * 1024)} MB.")
+        if kind == "text":
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError(f"{name} isn't a text file.")
+    return uploads
+
+
+def stage_files(wid, uploads, round_n, existing=()):
+    """Write attachment blobs and return their entries for workshop.json. Writing the blobs first means
+    workshop.json (the one save that counts) never points at a file that isn't there."""
+    taken, out = set(existing), []
+    for name, data in check_uploads(uploads):
+        name = clean_name(name)
+        kind, mime = file_kind(name)
+        stem, ext = os.path.splitext(name)
+        i = 2
+        while name in taken or STORE.get_bytes(wpath(wid, "files", name)) is not None:
+            name, i = f"{stem}-{i}{ext}", i + 1
+        taken.add(name)
+        STORE.put(wpath(wid, "files", name), data, f"{wid}: attach {name}", create_only=True)
+        out.append({"name": name, "kind": kind, "type": mime.split(";")[0], "size": len(data), "round": round_n, "added": _now()})
+    return out
+
+
+def attach(wid, uploads):
+    """Attach files to an open workshop's current round (chair page 'Attach' form)."""
+    ws, _ = load_ws(wid)
+    if ws.get("status") != "open":
+        raise ValueError("This workshop is closed.")
+    entries = stage_files(wid, uploads, current_round(ws)["n"], [x["name"] for x in ws.get("files", [])])
+    if not entries:
+        raise ValueError("Pick a file to attach.")
+    with _ws_lock:
+        ws, sha = load_ws(wid)
+        ws.setdefault("files", []).extend(entries)
+        save_ws(ws, sha, f"{wid}: attached {', '.join(e['name'] for e in entries)}")
+
+
+def parse_multipart(body, ctype):
+    """multipart/form-data -> (fields, [(filename, bytes)]). Standard library email parser."""
+    import email.parser
+    import email.policy
+    msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+        b"Content-Type: " + ctype.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n" + body)
+    if not msg.is_multipart():
+        raise ValueError("bad upload")
+    fields, files = {}, []
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        fname = part.get_filename()
+        data = part.get_payload(decode=True) or b""
+        if fname is not None:
+            if data:
+                files.append((fname, data))
+        else:
+            fields.setdefault(name, data.decode("utf-8", "replace"))
+    return fields, files
 
 
 def load_ws(wid):
@@ -469,6 +582,12 @@ def ws_read(who, id):
         "server_code": ("If this workshop reviews neat.adversaries itself, read the running code with ws_source "
                         "(no GitHub needed). Cite it as source_type 'repo' with the file and line."),
     }
+    if ws.get("files"):
+        out["attachments"] = [{"name": x["name"], "kind": x["kind"], "size": x["size"], "round": x["round"]}
+                              for x in ws["files"]]
+        out["attachments_note"] = ("Joe attached these. Open each with ws_file(id, name) before submitting. "
+                                   "If you can't see an image, say so in your submission; don't guess what it shows. "
+                                   "Cite them as source_type 'workshop' with the file name.")
     if rnd:
         out["current_round"] = {"round": rnd["n"], "status": rnd["status"], "prompt": rnd.get("prompt", "")}
         if rnd["status"] == "open":
@@ -618,6 +737,30 @@ def source_files():
     return out
 
 
+def ws_file(who, id, name, start=1, lines=400):
+    """An attachment: images as MCP image content, text paged with line numbers. Returns MCP content."""
+    ws, _ = load_ws(id)
+    if who not in ws["participants"]:
+        return None, {"error": "You're not a participant in this workshop."}
+    entry = next((x for x in ws.get("files", []) if x["name"] == name), None)
+    if not entry:
+        names = ", ".join(x["name"] for x in ws.get("files", [])) or "none"
+        return None, {"error": f"No attachment {name!r}. Attachments: {names}"}
+    data = STORE.get_bytes(wpath(id, "files", name))
+    if data is None:
+        return None, {"error": "That attachment is missing from storage. Tell Joe."}
+    if entry["kind"] == "image":
+        return [{"type": "text", "text": f"{name} — image attached by Joe for round {entry['round']}. "
+                 "If this image doesn't come through for you, say so in your submission."},
+                {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": entry["type"]}], None
+    text = data.decode("utf-8", "replace").splitlines()
+    start, lines = max(1, int(start or 1)), max(1, min(int(lines or 400), 800))
+    end = min(len(text), start + lines - 1)
+    more = f" Next page: ws_file(id='{id}', name='{name}', start={end + 1})." if end < len(text) else " End of file."
+    body = "\n".join(f"{i:5d}  {text[i - 1]}" for i in range(start, end + 1))
+    return [{"type": "text", "text": f"{name} — lines {start}-{end} of {len(text)}.{more}\n\n{body}"}], None
+
+
 def ws_source(who, path="", start=1, lines=400):
     """This server's own code, exactly the version running now (for reviews of neat.adversaries itself)."""
     commit = os.environ.get("RAILWAY_GIT_COMMIT_SHA", "")[:7] or "local"
@@ -647,6 +790,13 @@ TOOLS = [
                      "your own submission, and all unsealed earlier rounds with Joe's rulings. Other "
                      "participants' work in the open round stays hidden."),
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+     "annotations": RO},
+    {"name": "ws_file",
+     "description": ("Open a file Joe attached to a workshop (ws_read lists them under 'attachments'). Images come "
+                     "back as images; text and code come back with line numbers, in pages of up to 800 lines."),
+     "inputSchema": {"type": "object", "properties": {
+         "id": {"type": "string"}, "name": {"type": "string"}, "start": {"type": "integer"}, "lines": {"type": "integer"}},
+         "required": ["id", "name"]},
      "annotations": RO},
     {"name": "ws_source",
      "description": ("Read the neat.adversaries server's own source code, exactly the version running now "
@@ -699,6 +849,14 @@ def handle_rpc(msg, who):
                 out = ws_list(who)
             elif name == "ws_read":
                 out = ws_read(who, str(args.get("id", "")))
+            elif name == "ws_file":
+                try:
+                    content, out = ws_file(who, str(args.get("id", "")), str(args.get("name", "")),
+                                           int(args.get("start") or 1), int(args.get("lines") or 400))
+                except (TypeError, ValueError) as e:
+                    content, out = None, {"error": str(e) or "start and lines must be numbers."}
+                if content:
+                    return {"jsonrpc": "2.0", "id": mid, "result": {"content": content, "isError": False}}
             elif name == "ws_source":
                 try:
                     out = ws_source(who, str(args.get("path") or ""), int(args.get("start") or 1), int(args.get("lines") or 400))
@@ -1026,7 +1184,8 @@ h1,h2,h3{font-family:"Archivo Narrow","Arial Narrow",sans-serif;letter-spacing:-
 a{color:#141410}input,textarea,select{font:inherit;width:100%;box-sizing:border-box;padding:10px;border:2px solid #141410;border-radius:8px;background:#fffdf7;margin:4px 0 12px}
 textarea{min-height:140px}button{font:inherit;font-weight:700;padding:10px 16px;border:2px solid #141410;border-radius:8px;background:#ffd6b9;cursor:pointer}
 button.go{background:#f04b0b;color:#fff}.card{background:#fff;border:2px solid #141410;border-radius:12px;padding:14px 18px;margin:14px 0}
-details.sub{border-top:1px solid #ddd;padding:8px 0}details.sub h3{font-size:1em;margin:12px 0 4px}
+details.sub{border-top:1px solid #ddd;padding:8px 0}.files{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;margin:10px 0}
+.files img{width:96px;height:96px;object-fit:cover;border:2px solid #141410;border-radius:8px}.files a.doc{padding:8px 10px;border:2px solid #141410;border-radius:8px;background:#fff;font-size:.9em}details.sub h3{font-size:1em;margin:12px 0 4px}
 .src{display:block;font-size:.85em;color:#5c5b55}summary{cursor:pointer;padding:6px 0}
 .mono{font-family:ui-monospace,Menlo,monospace;font-size:.85em;letter-spacing:.04em;text-transform:uppercase}
 .ok{color:#1d7a3a;font-weight:700}.wait{color:#8a6d00;font-weight:700}.err{color:#b00020;font-weight:700}
@@ -1059,6 +1218,8 @@ STATIC = {   # public path -> (file, content type)
 }
 
 
+FILE_INPUT = ('<label>Attach <span style="font-weight:400">(optional: photos, screenshots, text or code)</span></label>'
+              '<input type="file" name="files" multiple accept="image/*,.txt,.md,.py,.js,.ts,.json,.csv,.html,.css,.yml,.yaml,.toml,.xml,.svg,.sh,.sql,.swift,.kt,.java">')
 KEEP_FIELDS = (("brief", "What you wrote"), ("ruling", "Your call"), ("prompt", "Prompt"), ("json", "Submission"))
 
 
@@ -1146,6 +1307,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         if self.path.startswith(("/mcp", "/.well-known", "/register", "/token")):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version")
@@ -1156,7 +1318,7 @@ class Handler(BaseHTTPRequestHandler):
             # chatgpt.com, Google). Browsers apply form-action to that redirect, so only the
             # chair pages get form-action 'self'.
             fa = "" if self.path.startswith("/authorize") else "form-action 'self'; "
-            self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; connect-src 'self'; {fa}frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self' blob:; manifest-src 'self'; worker-src 'self'; connect-src 'self'; {fa}frame-ancestors 'none'")
             self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
@@ -1198,8 +1360,13 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n else b""
 
     def form(self):
+        ctype = self.headers.get("Content-Type", "")
+        if ctype.lower().startswith("multipart/form-data") and self.path.startswith("/chair/"):
+            fields, files = parse_multipart(self.body(limit=MAX_UPLOAD), ctype)
+            fields["_files"] = files
+            return fields
         raw = self.body()
-        if "json" in self.headers.get("Content-Type", ""):
+        if "json" in ctype:
             out = json.loads(raw or b"{}")
             if not isinstance(out, dict):
                 raise ValueError("expected an object")
@@ -1449,6 +1616,16 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/chair/w/([a-z0-9-]+)$", path)
             if m:
                 return self.chair_workshop(sess, m.group(1))
+            m = re.match(r"^/chair/w/([a-z0-9-]+)/f/([A-Za-z0-9._-]+)$", path)
+            if m:
+                ws, _ = load_ws(m.group(1))
+                entry = next((x for x in ws.get("files", []) if x["name"] == m.group(2)), None)
+                data = STORE.get_bytes(wpath(ws["id"], "files", entry["name"])) if entry else None
+                if data is None:
+                    return self.send(404, {"error": "not found"})
+                kind, mime = file_kind(entry["name"])
+                return self.send(200, data, mime, headers={"Content-Disposition": f'inline; filename="{entry["name"]}"',
+                                                           "Content-Security-Policy": "sandbox; default-src 'none'"})
         except ValueError as e:
             return self.html(page("Not found", f"<p class=err>{esc(e)}</p>"), 404)
         except StoreError as e:
@@ -1480,9 +1657,10 @@ class Handler(BaseHTTPRequestHandler):
             f'<div><label><input type="checkbox" name="p_{n}" checked style="width:auto"> {n}</label>'
             f'<input name="src_{n}" value="{esc(",".join(s))}"></div>' for n, s in DEFAULT_SOURCES.items())
         self.html(page("neat.adversaries", f"""{needs}<h1>Workshops<em>.</em></h1>{table}
-<div class="card"><h2>New workshop<em>.</em></h2><form method="post" action="/chair/create">{self.csrf_field(sess)}
+<div class="card"><h2>New workshop<em>.</em></h2><form method="post" action="/chair/create" enctype="multipart/form-data">{self.csrf_field(sess)}
 <label>What should they work on? <span style="font-weight:400">(first line becomes the title)</span></label>
 <textarea name="brief" required placeholder="Adversarial test of the server&#10;&#10;Find the weakest parts of ..."></textarea>
+<label>Attach <span style="font-weight:400">(optional: photos, screenshots, text or code)</span></label><input type="file" name="files" multiple accept="image/*,.txt,.md,.py,.js,.ts,.json,.csv,.html,.css,.yml,.yaml,.toml,.xml,.svg,.sh,.sql,.swift,.kt,.java">
 <details><summary>Options</summary>
 <label>Title <span style="font-weight:400">(blank = first line)</span></label><input name="title" maxlength="120">
 <label>ID <span style="font-weight:400">(blank = next number)</span></label><input name="id" pattern="[a-z0-9][a-z0-9-]{{1,47}}" placeholder="auto">
@@ -1508,6 +1686,14 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
         parts.append(f'<h1>{esc(ws["title"])}<em>.</em></h1><p class="mono">{esc(wid)} · {esc(ws.get("status"))}</p>'
                      f'<p>Participants: {esc(", ".join(sorted(ws["participants"])))}</p><ul>{rule_html}</ul>'
                      f'<details><summary>Brief</summary><pre>{esc(brief)}</pre></details>')
+        if ws.get("files"):
+            parts.append('<div class="files">' + "".join(
+                (f'<a href="/chair/w/{esc(wid)}/f/{esc(x["name"])}"><img src="/chair/w/{esc(wid)}/f/{esc(x["name"])}" alt="{esc(x["name"])}"></a>'
+                 if x["kind"] == "image" else f'<a class="doc" href="/chair/w/{esc(wid)}/f/{esc(x["name"])}">{esc(x["name"])}</a>')
+                for x in ws["files"]) + '</div>')
+        if ws.get("status") == "open":
+            parts.append(f'<details><summary>Attach files</summary><form method="post" action="/chair/w/{esc(wid)}/attach" '
+                         f'enctype="multipart/form-data">{csrf}{FILE_INPUT}<button>Attach</button></form></details>')
         for r in ws["rounds"]:
             n = r["n"]
             block = [f'<div class="card"><h2>Round {n}<em>.</em></h2><p class="mono">{esc(r["status"])}</p>'
@@ -1541,9 +1727,9 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
                     block.append(f'<h3>Your ruling</h3><pre>{esc(r["ruling"])}</pre>')
                 elif ws.get("status") == "open":
                     block.append(
-                        f'<form method="post" action="/chair/w/{esc(wid)}/decide">{csrf}<input type="hidden" name="n" value="{n}">'
+                        f'<form method="post" action="/chair/w/{esc(wid)}/decide" enctype="multipart/form-data">{csrf}<input type="hidden" name="n" value="{n}">'
                         f'<label>Your call <span style="font-weight:400">(what survives, what’s cut, what they do next)</span></label>'
-                        f'<textarea name="ruling" required></textarea>'
+                        f'<textarea name="ruling" required></textarea>{FILE_INPUT}'
                         f'<details><summary>Credit ledger (optional)</summary>'
                         f'<label>One line each: idea | originated by | improved by | flaw caught by | outcome</label>'
                         f'<textarea name="ledger" placeholder="Swap as climax | claude | chatgpt | — | kept"></textarea></details>'
@@ -1598,12 +1784,13 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
         try:
             if path == "/chair/create":
                 return self.redirect(f"/chair/w/{chair_create(f)}")
-            m = re.match(r"^/chair/w/([a-z0-9-]+)/(unseal|rule|next|close|manual|decide)$", path)
+            m = re.match(r"^/chair/w/([a-z0-9-]+)/(unseal|rule|next|close|manual|decide|attach)$", path)
             if not m:
                 return self.send(404, {"error": "not found"})
             wid, action = m.groups()
             {"unseal": chair_unseal, "rule": chair_rule, "next": chair_next,
-             "close": chair_close, "manual": chair_manual, "decide": chair_decide}[action](wid, f)
+             "close": chair_close, "manual": chair_manual, "decide": chair_decide,
+             "attach": lambda w, f: attach(w, f.get("_files") or [])}[action](wid, f)
             return self.redirect(f"/chair/w/{wid}")
         except ValueError as e:
             return self.html(page("Problem", f"<p class=err>{esc(e)}</p>{kept_text(f)}<p><a href='/chair'>Back to workshops</a></p>"), 400)
@@ -1650,6 +1837,7 @@ def chair_create(f):
     brief = str(f.get("brief", "")).strip()
     if not brief:
         raise ValueError("Write what they should work on.")
+    check_uploads(f.get("_files") or [])
     title = (str(f.get("title", "")).strip() or title_from(brief))[:120]
     prompt = str(f.get("prompt", "")).strip() or "Round 1: respond to the brief."
     wid = str(f.get("id", "")).strip().lower() or next_id(title)
@@ -1677,8 +1865,9 @@ def chair_create(f):
             raise ValueError(f"Workshop {wid} already exists.")
         _, bsha = STORE.get(wpath(wid, "brief.md"))      # left over from an interrupted create?
         STORE.put(wpath(wid, "brief.md"), brief + "\n", f"{wid}: brief", sha=bsha)
+        files = stage_files(wid, f.get("_files") or [], 1)
         ws = {"id": wid, "title": title, "created": _now(), "status": "open", "participants": people,
-              "rounds": [{"n": 1, "status": "open", "opened": _now(), "prompt": prompt}]}
+              "rounds": [{"n": 1, "status": "open", "opened": _now(), "prompt": prompt}], "files": files}
         STORE.put(wpath(wid, "workshop.json"), json.dumps(ws, indent=2, ensure_ascii=False) + "\n",
                   f"{wid}: created, round 1 open", create_only=True)
     return wid
@@ -1720,11 +1909,17 @@ def chair_rule(wid, f, then=None):
         if len(cells) != 5:
             raise ValueError(f"Ledger line needs 5 parts separated by '|': {line}")
         entries.append(cells)
+    uploads = check_uploads(f.get("_files") or [])
+    if uploads and then != "next":
+        raise ValueError("Attachments go with 'Send to next round'. To close, remove them.")
     with _ws_lock:
         ws, sha = load_ws(wid)
         rnd = current_round(ws)
         if ws.get("status") != "open" or not rnd or rnd["status"] != "unsealed" or str(rnd["n"]) != str(f.get("n")):
             raise ValueError("Rule on the latest unsealed round.")
+        if uploads:
+            ws.setdefault("files", []).extend(
+                stage_files(wid, uploads, rnd["n"] + 1, [x["name"] for x in ws.get("files", [])]))
         rnd["status"], rnd["ruled"], rnd["ruling"] = "ruled", _now(), ruling
         if entries:
             rnd["ledger"] = [dict(zip(("idea", "originated", "improved", "flaw", "outcome"), e)) for e in entries]

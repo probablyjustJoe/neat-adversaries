@@ -21,8 +21,8 @@ TOKEN = os.environ.get("FAKE_TOKEN", "test-token")
 REPO = os.environ.get("FAKE_REPO", "probablyjustJoe/neat-adversaries-data")
 
 
-def sha(text):
-    return hashlib.sha1(text.encode()).hexdigest()
+def sha(data):
+    return hashlib.sha1(data).hexdigest()
 
 
 class H(BaseHTTPRequestHandler):
@@ -55,8 +55,15 @@ class H(BaseHTTPRequestHandler):
         with LOCK:
             if p in FILES:
                 t = FILES[p]
+                if "raw" in (self.headers.get("Accept") or ""):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(t)))
+                    self.end_headers()
+                    return self.wfile.write(t)
                 return self.out(200, {"type": "file", "path": p, "sha": sha(t),
-                                      "content": base64.b64encode(t.encode()).decode()})
+                                      "content": base64.b64encode(t).decode() if len(t) <= 1024 * 1024 else "",
+                                      "encoding": "base64" if len(t) <= 1024 * 1024 else "none"})
             kids = {k[len(p) + 1:].split("/")[0] for k in FILES if k.startswith(p + "/")}
             if kids:
                 return self.out(200, [{"name": k, "type": "dir"} for k in sorted(kids)])
@@ -67,7 +74,7 @@ class H(BaseHTTPRequestHandler):
         if p is None:
             return
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
-        text = base64.b64decode(body["content"]).decode()
+        text = base64.b64decode(body["content"])
         with LOCK:
             if p in FILES:
                 if not body.get("sha"):

@@ -33,10 +33,10 @@ def check(cond, label):
         FAILS.append(label)
 
 
-def req(method, path, body=None, headers=None, form=False):
+def req(method, path, body=None, headers=None, form=False, body_bytes=None):
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
     h = dict(headers or {})
-    data = None
+    data = body_bytes
     if body is not None:
         if form:
             data = urllib.parse.urlencode(body, doseq=True).encode()
@@ -49,6 +49,26 @@ def req(method, path, body=None, headers=None, form=False):
     out = r.status, dict(r.getheaders()), r.read().decode(errors="replace")
     c.close()
     return out
+
+
+def multipart(path, fields, files, cookie):
+    """POST multipart/form-data like a browser: fields {name: value}, files [(field, filename, bytes, type)]."""
+    b = "----neat" + secrets.token_hex(8)
+    out = b""
+    for k, v in fields.items():
+        out += f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+    for field, fname, data, ctype in files:
+        out += (f'--{b}\r\nContent-Disposition: form-data; name="{field}"; filename="{fname}"\r\n'
+                f'Content-Type: {ctype}\r\n\r\n').encode() + data + b"\r\n"
+    out += f"--{b}--\r\n".encode()
+    return req("POST", path, None, {"Cookie": cookie, "Content-Type": f"multipart/form-data; boundary={b}",
+                                    "Content-Length": str(len(out))}, body_bytes=out)
+
+
+def call_raw(tok, name, args):
+    s, _, b = req("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": name, "arguments": args}}, {"Authorization": f"Bearer {tok}"})
+    return json.loads(b)["result"]
 
 
 def sign_in(who):
@@ -325,6 +345,50 @@ def run():
     check(s == 400, "a push endpoint that isn't a real push service is refused")
     s, _, body = req("POST", "/chair/push/subscribe", {"csrf": chair.csrf, "sub": sub}, {"Cookie": chair.cookie})
     check(s == 200 and json.loads(body).get("ok"), "the chair app can register a phone for notifications")
+
+    # --- attachments
+    import struct, zlib
+    def png(w, h):
+        raw = b"".join(b"\x00" + b"\xf0\x4b\x0b" * w for _ in range(h))
+        chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    img = png(40, 30)
+    s, h, page = multipart("/chair/create", {"csrf": chair.csrf, "brief": "Poster review\n\nIs this orange too loud?", "id": "poster-review"},
+                           [("files", "My Poster (final).png", img, "image/png"), ("files", "notes.md", b"line one\nline two\n", "text/markdown")],
+                           chair.cookie)
+    check(s == 303 and h.get("Location") == "/chair/w/poster-review", f"one box + attachments creates the workshop ({s})")
+    rd = call(tok["gemini"], "ws_read", {"id": "poster-review"})
+    names = [a["name"] for a in rd.get("attachments", [])]
+    check(names == ["My-Poster-final.png", "notes.md"] and "ws_file" in rd.get("attachments_note", ""),
+          f"ws_read lists attachments with safe names ({names})")
+    res = call_raw(tok["gemini"], "ws_file", {"id": "poster-review", "name": "My-Poster-final.png"})
+    imgs = [c for c in res["content"] if c["type"] == "image"]
+    check(imgs and base64.b64decode(imgs[0]["data"]) == img and imgs[0]["mimeType"] == "image/png",
+          "ws_file returns the image itself, byte for byte, as MCP image content")
+    res = call_raw(tok["claude"], "ws_file", {"id": "poster-review", "name": "notes.md"})
+    check("lines 1-2 of 2" in res["content"][0]["text"] and "    2  line two" in res["content"][0]["text"], "ws_file returns text with line numbers")
+    r = call(tok["claude"], "ws_file", {"id": "poster-review", "name": "../workshop.json"})
+    check("No attachment" in r.get("error", ""), "ws_file only opens listed attachments")
+    s, h, body = chair.get("/chair/w/poster-review/f/My-Poster-final.png")
+    check(s == 200 and h.get("Content-Type") == "image/png" and h.get("X-Content-Type-Options") == "nosniff"
+          and "sandbox" in json.dumps(h), "chair page serves the attachment, sandboxed")
+    s, _, page = chair.get("/chair/w/poster-review")
+    check('class="files"' in page and "My-Poster-final.png" in page and 'action="/chair/w/poster-review/attach"' in page,
+          "workshop page shows attachments and an Attach form")
+    s, _, _ = multipart("/chair/w/poster-review/attach", {"csrf": chair.csrf}, [("files", "My Poster (final).png", img, "image/png")], chair.cookie)
+    rd = call(tok["gemini"], "ws_read", {"id": "poster-review"})
+    check(s == 303 and [a["name"] for a in rd["attachments"]][-1] == "My-Poster-final-2.png", "same name attached twice gets -2, never overwrites")
+    s, _, page = multipart("/chair/create", {"csrf": chair.csrf, "brief": "KEEP-THIS-BRIEF"}, [("files", "virus.exe", b"MZ", "application/octet-stream")], chair.cookie)
+    check(s == 400 and "attach images" in page and "KEEP-THIS-BRIEF" in page, "unsupported file type refused, brief shown back")
+    s, _, page = multipart("/chair/create", {"csrf": chair.csrf, "brief": "x"}, [("files", "big.png", b"\x89PNG" + b"0" * (10 * 1024 * 1024 + 1), "image/png")], chair.cookie)
+    check(s == 400 and "over 10 MB" in page, "a file over 10 MB is refused")
+    for who in ("chatgpt", "claude", "gemini"):
+        call(tok[who], "ws_submit", {"id": "poster-review", "round": 1, "submission": {"move": "pass", "reason": "ok"}})
+    s, _, _ = multipart("/chair/w/poster-review/decide", {"csrf": chair.csrf, "n": "1", "ruling": "Round 2: compare these.", "then": "next"},
+                        [("files", "v2.png", img, "image/png")], chair.cookie)
+    rd = call(tok["claude"], "ws_read", {"id": "poster-review"})
+    check(s == 303 and rd["current_round"]["round"] == 2 and any(a["name"] == "v2.png" and a["round"] == 2 for a in rd["attachments"]),
+          "ruling + attachment: next round opens with the file attached to it")
 
     # --- one-box start: just the brief
     s, h, _ = chair.post("/chair/create", {"brief": "# Stress test the chair page\n\nBreak it if you can."})

@@ -35,6 +35,14 @@ has been open 3 hours (`REMIND_AFTER_HOURS`) with someone missing. The VAPID key
 `SECRET_KEY`; phone subscriptions live in the data repo at `push/subscriptions.json`. The chair
 sign-in lasts 30 days.
 
+## Attachments
+
+Joe can attach photos, screenshots, text and code when he starts a workshop, when he sends a ruling
+to the next round, or any time from the workshop page. Phone photos (HEIC included) become JPEGs of at
+most 2048 px in the browser before upload. Files live in the data repo under
+`workshops/<id>/files/`; `ws_read` lists them and `ws_file` returns images as images and text with
+line numbers. A model that can't see an image is told to say so rather than guess.
+
 ## Deploys
 
 Railway auto-deploys pushes to `main` with **Wait for CI** on: `.github/workflows/tests.yml` runs the

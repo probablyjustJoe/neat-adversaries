@@ -9,6 +9,55 @@
     });
   });
 
+  // Attachments: phone photos (often HEIC and 4000+ px) become JPEGs of at most 2048 px before upload,
+  // so every model can read them and they upload fast on cellular. Small PNG/JPEG/GIF/WebP go as-is.
+  var KEEP = /^image\/(png|jpeg|gif|webp)$/;
+  var MAX = 2048;
+  var shrink = function (file) {
+    if (!/^image\//.test(file.type) && !/\.(heic|heif)$/i.test(file.name)) return Promise.resolve(file);
+    if (KEEP.test(file.type) && file.size < 1.5 * 1024 * 1024) return Promise.resolve(file);
+    var url = URL.createObjectURL(file);
+    return new Promise(function (ok, bad) {
+      var img = new Image();
+      img.onload = function () {
+        var k = Math.min(1, MAX / Math.max(img.naturalWidth, img.naturalHeight));
+        var c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        c.toBlob(function (b) {
+          if (!b) return bad(new Error("Couldn't read " + file.name));
+          ok(new File([b], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' }));
+        }, 'image/jpeg', 0.88);
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); bad(new Error("Couldn't read " + file.name)); };
+      img.src = url;
+    });
+  };
+  document.querySelectorAll('form[enctype="multipart/form-data"]').forEach(function (form) {
+    form.addEventListener('submit', function (e) {
+      var input = form.querySelector('input[type=file]');
+      if (!input || !input.files.length) return;          // nothing attached: normal submit
+      e.preventDefault();
+      var btns = form.querySelectorAll('button'); btns.forEach(function (b) { b.disabled = true; });
+      var sub = e.submitter;
+      var note = document.createElement('p'); note.textContent = 'Uploading…'; form.appendChild(note);
+      Promise.all(Array.prototype.map.call(input.files, shrink)).then(function (files) {
+        var fd = new FormData(form);
+        fd.delete('files');
+        files.forEach(function (f) { fd.append('files', f, f.name); });
+        if (sub && sub.name) fd.append(sub.name, sub.value);
+        return fetch(form.action, { method: 'POST', body: fd, credentials: 'same-origin' });
+      }).then(function (r) {
+        if (r.redirected) { window.location.href = r.url; return; }
+        return r.text().then(function (html) { document.open(); document.write(html); document.close(); });
+      }).catch(function (err) {
+        note.textContent = err.message + ' Nothing was saved.';
+        btns.forEach(function (b) { b.disabled = false; });
+      });
+    });
+  });
+
   var box = document.getElementById('push');
   if (!box) return;
   var say = function (t) { document.getElementById('push-status').textContent = t; };
