@@ -450,5 +450,58 @@ def run():
     check(all(w["id"] != "009-mixed" for w in lst["workshops"]), "closed workshops drop off ws_list")
 
 
+    # Discovery: a single proposal survives two identical submissions and wins.
+    wid = "robin"
+    path = "/chair/w/" + wid
+    s, _, page = chair.get("/chair")
+    check('name="discovery" checked' in page and "Neon" in page, "default chair protocol credits Neon")
+    s, _, _ = chair.post("/chair/create", {"id": wid, "brief": "Report attendance", "discovery": "on"})
+    check(s == 303, "start discovery")
+
+    def read():
+        return call(tok["claude"], "ws_read", {"id": wid})
+
+    def send(who, n, **fields):
+        return call(tok[who], "ws_submit", {"id": wid, "round": n, "submission": fields})
+
+    def advance(n):
+        status, _, _ = chair.post(path + "/decide", {"n": str(n), "ruling": "Compare cost and time", "then": "next"})
+        check(status == 303, f"advance after {n}")
+
+    check(not send("claude", 1, move="critique", verdict="keep", strongest_attack="x")["accepted"],
+          "no verdicts before discovery")
+    send("gemini", 1, move="discover", options=["Hosted <service>", "Hosted <service>"],
+         facts=[{"claim": "HIDDEN-FACT", "source_type": "private", "source": "ask Joe"}])
+    check("Hosted" not in json.dumps(read()), "discovery sealed")
+    send("claude", 1, move="discover", options=["Script"])
+    send("chatgpt", 1, move="discover", options=["Script"])
+    check(not read()["earlier_rounds"], "no discovery attribution during chair handoff")
+    s, _, page = chair.get(path)
+    check("proposed once" in page and "Hosted &lt;service&gt;" in page and "HIDDEN-FACT" in page,
+          "chair sees escaped, attributed singleton and private evidence")
+    advance(1)
+    rd = read()
+    check(rd["current_round"]["candidates"] == {"C1": "Hosted <service>", "C2": "Script"}
+          and not rd["earlier_rounds"], "full deduplicated pool without votes or sources of proposals")
+    review = dict(move="evaluate", preferred="C1", why="quickest", assessments={"C2": "custom"})
+    check(not send("claude", 2, **review)["accepted"], "cannot skip singleton")
+    review["assessments"]["C1"] = "lowest setup time"
+    check(not send("claude", 2, **dict(review, preferred="C3"))["accepted"], "unknown winner rejected")
+    send("gemini", 2, **review)
+    check("quickest" not in json.dumps(read()), "other evaluations stay sealed")
+    send("claude", 2, **review)
+    send("chatgpt", 2, **review)
+    history = json.dumps(read()["earlier_rounds"])
+    check("HIDDEN-FACT" not in history and history.count("**Preferred:** C1") == 3
+          and "Hosted <service>" in history, "singleton wins and private fact stays private")
+    for n, stage in [(3, "Adversarial review"), (4, "Final recommendation")]:
+        advance(n - 1)
+        check(read()["current_round"]["phase"] == stage, stage)
+        for who in ("gemini", "chatgpt", "claude"):
+            send(who, n, move="critique", verdict="keep", strongest_attack="C1 has recurring costs")
+    s, _, _ = chair.post(path + "/decide", {"n": "4", "ruling": "Adopt C1", "then": "close"})
+    check(s == 303 and read()["status"] == "closed", "Joe closes after recommendations")
+
+
 if __name__ == "__main__":
     main()
