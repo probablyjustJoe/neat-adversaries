@@ -437,6 +437,52 @@ def _list(v, field):
     return v
 
 
+# The candidate set freezes with the first unseal, under the submission lock.
+# Only exact repeats share an ID. Similar wording can hide different constraints.
+def collect_candidates(ws):
+    origins = {}
+    for who in sorted(ws["participants"]):
+        sub = read_sub(ws["id"], 1, who)
+        if sub and sub["move"] == "discover":
+            for idea in sub["options"]:
+                origins.setdefault(idea, []).append(who)
+    return {f"C{i}": {"option": idea, "originators": origins[idea]}
+            for i, idea in enumerate(sorted(origins), 1)}
+
+
+def phase(ws, n):
+    if ws.get("protocol") != "discovery-v1":
+        return ""
+    return {1: "Discovery", 2: "Evaluation", 3: "Adversarial review"}.get(n, "Final recommendation")
+
+
+def instructions(n):
+    if n == 1:
+        return ("Neon (Gemini) proposed protecting options raised once. Independently generate feasible options from the brief before ranking anything. "
+                "Consider a different approach outside the obvious choices. Submit unranked, "
+                "self-contained options without names, votes or arguments from authority.")
+    if n == 2:
+        return ("Independently assess every ID against the same constraints. Give a tradeoff or "
+                "reason for each, then name your preferred ID (or none) and why. "
+                "Neon (Gemini) proposed protecting options raised once through evaluation. "
+                "Frequency is not evidence of merit.")
+    if n == 3:
+        return ("Challenge the evaluations. Identify the strongest rejected alternative by ID, "
+                "what could overturn the favorite and how to check it. Flag any unsupported omission.")
+    return ("Recommend an outcome by ID or explain why none qualifies. Address the strongest "
+            "objection, unresolved dissent and what evidence would change your recommendation.")
+
+
+def template(ws, n):
+    if phase(ws, n) and n == 1:
+        return {"move": "discover", "options": [""]}
+    if phase(ws, n) and n == 2:
+        return {"move": "evaluate", "assessments": {k: "" for k in ws["candidates"]},
+                "preferred": "", "why": ""}
+    return {"move": "critique", "verdict": "revise", "strongest_attack": "",
+            "facts": [], "hypotheses": [], "taste": [], "counter_proposal": ""}
+
+
 def validate(sub, ws):
     """Return a clean submission or raise ValueError with a fixable message."""
     if not isinstance(sub, dict):
@@ -444,12 +490,43 @@ def validate(sub, ws):
     move = sub.get("move")
     if move == "pass":
         return {"move": "pass", "reason": _s(sub.get("reason"), "reason", required=True)}
+    n = current_round(ws)["n"] if ws.get("protocol") == "discovery-v1" else 0
+    if n == 1:
+        if move != "discover":
+            raise ValueError("Submit discover with unranked options, or pass.")
+        options = [_s(x, "option", True) for x in _list(sub.get("options"), "options")]
+        if not options:
+            raise ValueError("Provide at least one option or pass.")
+        return {"move": move, "options": list(dict.fromkeys(options)), **evidence(sub, ws)}
+    if n == 2:
+        pool = ws["candidates"]
+        reviews = sub.get("assessments")
+        if move != "evaluate" or not isinstance(reviews, dict) or set(reviews) != set(pool):
+            raise ValueError("Evaluate every candidate ID exactly once or pass. See ws_read.")
+        preferred = _s(sub.get("preferred"), "preferred", True)
+        if preferred != "none" and preferred not in pool:
+            raise ValueError("Choose an existing ID or 'none'.")
+        return {"move": move, "assessments": {k: _s(reviews[k], k, True) for k in pool},
+                "preferred": preferred, "why": _s(sub.get("why"), "why", True), **evidence(sub, ws)}
     if move != "critique":
         raise ValueError("'move' must be 'critique' or 'pass'.")
     verdict = sub.get("verdict")
     if verdict not in VERDICTS:
         raise ValueError(f"'verdict' must be one of {', '.join(VERDICTS)}.")
     attack = _s(sub.get("strongest_attack"), "strongest_attack", required=True)
+    details = evidence(sub, ws)
+    counter = _s(sub.get("counter_proposal"), "counter_proposal", required=verdict in ("revise", "replace"))
+    return {
+        "move": "critique", "verdict": verdict,
+        "strongest_attack": attack,
+        **details,
+        "counter_proposal": counter,
+        "show_me_both": _s(sub.get("show_me_both"), "show_me_both"),
+        "notes": _s(sub.get("notes"), "notes"),
+    }
+
+
+def evidence(sub, ws):
     rules = citation_rules(ws)
     facts = []
     for i, f in enumerate(_list(sub.get("facts"), "facts")):
@@ -472,15 +549,7 @@ def validate(sub, ws):
         hyps.append({"claim": _s(h.get("claim"), f"hypotheses[{i}].claim", True),
                      "test": _s(h.get("test"), f"hypotheses[{i}].test", True)})
     taste = [_s(t, f"taste[{i}]", True) for i, t in enumerate(_list(sub.get("taste"), "taste"))]
-    counter = _s(sub.get("counter_proposal"), "counter_proposal", required=verdict in ("revise", "replace"))
-    return {
-        "move": "critique", "verdict": verdict,
-        "strongest_attack": attack,
-        "facts": facts, "hypotheses": hyps, "taste": taste,
-        "counter_proposal": counter,
-        "show_me_both": _s(sub.get("show_me_both"), "show_me_both"),
-        "notes": _s(sub.get("notes"), "notes"),
-    }
+    return {"facts": facts, "hypotheses": hyps, "taste": taste}
 
 
 def render_sub(who, s, chair=False):
@@ -488,8 +557,14 @@ def render_sub(who, s, chair=False):
     if s["move"] == "pass":
         out.append(f"**Pass.** {s['reason']}")
         return "\n".join(out)
-    out.append(f"**Verdict:** {s['verdict']}")
-    out.append(f"**Strongest attack:** {s['strongest_attack']}")
+    if s["move"] == "discover":
+        out.extend(f"- {idea}" for idea in s["options"])
+    elif s["move"] == "evaluate":
+        out.extend(f"- {k}: {review}" for k, review in s["assessments"].items())
+        out.append(f"**Preferred:** {s['preferred']} — {s['why']}")
+    else:
+        out.append(f"**Verdict:** {s['verdict']}")
+        out.append(f"**Strongest attack:** {s['strongest_attack']}")
     shown = [f for f in s["facts"] if chair or f["source_type"] != "private"]
     held = len(s["facts"]) - len(shown)
     if shown:
@@ -503,7 +578,7 @@ def render_sub(who, s, chair=False):
     if s["taste"]:
         out.append("**Taste:**")
         out += [f"- {t}" for t in s["taste"]]
-    if s["counter_proposal"]:
+    if s.get("counter_proposal"):
         out.append(f"**Counter-proposal:** {s['counter_proposal']}")
     if s.get("show_me_both"):
         out.append(f"**Asks Joe for 'show me both':** {s['show_me_both']}")
@@ -530,6 +605,10 @@ def build_digest(ws, rnd, chair=False):
     lines = [f"# {ws['title']} — Round {n} digest", "",
              f"Unsealed {local_time(rnd.get('unsealed', ''))}. {sum(1 for s in subs.values() if s)} of "
              f"{len(subs)} participants submitted.", ""]
+    if n == 1 and phase(ws, n):
+        lines += [f"{k}: {v['option']} — {', '.join(v['originators'])}"
+                  for k, v in ws["candidates"].items()]
+        lines.append("")
     crit = {p: s for p, s in subs.items() if s and s["move"] == "critique"}
     if crit:
         lines += ["| | " + " | ".join(crit) + " |", "|---|" + "---|" * len(crit)]
@@ -590,6 +669,18 @@ def ws_read(who, id):
                                    "Cite them as source_type 'workshop' with the file name.")
     if rnd:
         out["current_round"] = {"round": rnd["n"], "status": rnd["status"], "prompt": rnd.get("prompt", "")}
+        n = rnd["n"]
+        if phase(ws, n):
+            cur = out["current_round"]
+            cur.update(phase=phase(ws, n), instructions=instructions(n),
+                       submission_template=template(ws, n))
+            if n >= 2:
+                cur["candidates"] = {k: v["option"] for k, v in ws["candidates"].items()}
+            if ws["status"] == "open" and (n == 1 or (n == 2 and rnd["status"] == "open")):
+                # Release the discovery record after evaluations lock, without
+                # exposing proposal frequency or originators during scoring.
+                out["earlier_rounds"] = []
+                cur["discovery_record"] = "Originators and counts withheld until evaluation unseals."
         if rnd["status"] == "open":
             mine = read_sub(id, rnd["n"], who)
             out["current_round"]["your_submission"] = mine
@@ -629,6 +720,9 @@ def ws_submit(who, id, round, submission):
     except StoreError as e:     # the submission is saved; the round heals on the next read or reminder pass
         print(f"auto-unseal {id}: {e}", file=sys.stderr, flush=True)
         unsealed = False
+    if unsealed and phase(ws, round) == "Discovery":
+        return {"accepted": True, "round": round, "unsealed": True,
+                "next": "Discovery complete. Joe sets evaluation criteria. Read the pool when round 2 opens."}
     if unsealed:
         return {"accepted": True, "round": rnd["n"], "unsealed": True,
                 "next": "You were the last one in, so the round is unsealed. Read the digest with ws_read. Joe rules next."}
@@ -656,6 +750,8 @@ def _unseal(ws, sha, rnd, auto=False):
     digest. If the digest write fails, ensure_files() rewrites it on the next page view or read."""
     wid = ws["id"]
     rnd["status"], rnd["unsealed"] = "unsealed", _now()
+    if phase(ws, rnd["n"]) == "Discovery":
+        ws["candidates"] = collect_candidates(ws)
     if auto:
         rnd["auto_unsealed"] = True
     save_ws(ws, sha, f"{wid} r{rnd['n']}: unsealed" + (" (everyone in)" if auto else ""))
@@ -806,7 +902,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}, "annotations": RO},
     {"name": "ws_read",
      "description": ("Read a workshop: the brief, the current round's prompt, this room's citation rules, "
-                     "your own submission, and all unsealed earlier rounds with Joe's rulings. Other "
+                     "your own submission, and released rounds with Joe's rulings. Discovery attribution is held until evaluation unseals. Other "
                      "participants' work in the open round stays hidden."),
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
      "annotations": RO},
@@ -828,7 +924,10 @@ TOOLS = [
      "annotations": RO},
     {"name": "ws_submit",
      "description": (
-         "Submit your sealed contribution to the open round. Either "
+         "Follow ws_read current_round.instructions and submission_template when present. "
+         "Discovery takes move discover and options (list of strings). Evaluation takes move evaluate, "
+         "assessments (ID to reason), preferred ID or 'none', and why. Both support facts, hypotheses, "
+         "taste and the pass alternative. Otherwise submit "
          "{move:'pass', reason:'one line'} or {move:'critique', verdict:'keep|revise|kill|replace', "
          "strongest_attack, facts:[{claim, source_type, source}], hypotheses:[{claim, test}], "
          "taste:[...], counter_proposal (required for revise/replace), show_me_both (optional: ask Joe "
@@ -842,7 +941,7 @@ TOOLS = [
 ]
 INSTRUCTIONS = (
     "neat.adversaries: Joe's sealed-round workshops. Read the brief and the room's citation rules "
-    "with ws_read before submitting. Work independently. Don't manufacture objections or consensus: "
+    "with ws_read before submitting. Follow current_round.instructions and submission_template when present. Work independently. Don't manufacture objections or consensus: "
     "Pass (with a one-line reason) is a legitimate move. Separate facts (with sources) from hypotheses "
     "(with a test) and taste. Joe is the chair and makes every decision.")
 
@@ -1266,6 +1365,13 @@ def results_html(ws, rnd):
     head = (f'<p>Unsealed {esc(local_time(rnd.get("unsealed", "")))}'
             f'{" (everyone was in)" if rnd.get("auto_unsealed") else ""}. '
             f'{sum(1 for v in subs.values() if v)} of {len(subs)} submitted.</p>')
+    if phase(ws, n) and n <= 2:
+        catalog = "".join(f'<li><b>{k}</b> {esc(v["option"])} · {esc(", ".join(v["originators"]))}'
+                          + (" · proposed once" if len(v["originators"]) == 1 else "") + "</li>"
+                          for k, v in ws["candidates"].items())
+        cards = "".join(f'<pre>{esc(render_sub(p, v, chair=True))}</pre>' if v
+                        else f'<p>{esc(p)} · no submission</p>' for p, v in subs.items())
+        return head + "<ol>" + catalog + "</ol>" + cards
     summary = "".join(
         f'<li><b>{esc(p)}</b>: ' + ("—" if not v else "pass" if v["move"] == "pass" else
             f'<b style="color:{VERDICT_COLORS.get(v["verdict"], "#141410")}">{esc(v["verdict"])}</b>') + "</li>"
@@ -1679,6 +1785,10 @@ class Handler(BaseHTTPRequestHandler):
             f'<input name="src_{n}" value="{esc(",".join(s))}"></div>' for n, s in DEFAULT_SOURCES.items())
         self.html(page("neat.adversaries", f"""{needs}<h1>Workshops<em>.</em></h1>{table}
 <div class="card"><h2>New workshop<em>.</em></h2><form method="post" action="/chair/create" enctype="multipart/form-data">{self.csrf_field(sess)}
+<label><input type="checkbox" name="discovery" checked style="width:auto"> Discover options before critique</label>
+<p>Start with the problem and constraints. Keep proposed solutions out of the brief and files.
+Each member evaluates the full list independently, including ideas raised once (Neon, Gemini).
+Then challenge the results and make final recommendations. Uncheck for direct critique.</p>
 <label>What should they work on? <span style="font-weight:400">(first line becomes the title)</span></label>
 <textarea name="brief" required placeholder="Adversarial test of the server&#10;&#10;Find the weakest parts of ..."></textarea>
 <label>Attach <span style="font-weight:400">(optional: photos, screenshots, text or code)</span></label><input type="file" name="files" multiple accept="image/*,.txt,.md,.py,.js,.ts,.json,.csv,.html,.css,.yml,.yaml,.toml,.xml,.svg,.sh,.sql,.swift,.kt,.java">
@@ -1719,6 +1829,8 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
             n = r["n"]
             block = [f'<div class="card"><h2>Round {n}<em>.</em></h2><p class="mono">{esc(r["status"])}</p>'
                      f'<details><summary>Prompt</summary><pre>{esc(r.get("prompt", ""))}</pre></details>']
+            if phase(ws, n):
+                block.append(f"<h3>{phase(ws, n)}</h3><p>{esc(instructions(n))}</p>")
             if r["status"] == "open":
                 done = set(submitters(ws, n))
                 block.append("<ul>" + "".join(
@@ -1740,16 +1852,21 @@ quotable only if everyone in the room can reach it.</p><div class="row">{boxes}<
                             f'<details><summary>Enter a submission by hand (fresh model, or yourself)</summary>'
                             f'<form method="post" action="/chair/w/{esc(wid)}/manual">{csrf}<select name="who">{opts}</select>'
                             f'<label>Submission JSON (same fields as ws_submit)</label><textarea name="json" required>'
-                            f'{{"move": "critique", "verdict": "revise", "strongest_attack": "", "facts": [], "hypotheses": [], "taste": [], "counter_proposal": ""}}'
+                            f'{esc(json.dumps(template(ws, n)))}'
                             f'</textarea><button>Lock it in</button></form></details>')
             else:
                 block.append(results_html(ws, r))
                 if r.get("ruling"):
                     block.append(f'<h3>Your ruling</h3><pre>{esc(r["ruling"])}</pre>')
                 elif ws.get("status") == "open":
+                    hint = "what survives, what’s cut, what they do next"
+                    if phase(ws, n) and n < 4:
+                        hint = "Next: " + phase(ws, n + 1) + ". "
+                        hint += ("Set neutral criteria only. All options carry forward. Avoid names and counts."
+                                 if n == 1 else "Keep dissent visible. State what to test.")
                     block.append(
                         f'<form method="post" action="/chair/w/{esc(wid)}/decide" enctype="multipart/form-data">{csrf}<input type="hidden" name="n" value="{n}">'
-                        f'<label>Your call <span style="font-weight:400">(what survives, what’s cut, what they do next)</span></label>'
+                        f'<label>Your call <span style="font-weight:400">({hint})</span></label>'
                         f'<textarea name="ruling" required></textarea>{FILE_INPUT}'
                         f'<details><summary>Credit ledger (optional)</summary>'
                         f'<label>One line each: idea | originated by | improved by | flaw caught by | outcome</label>'
@@ -1889,6 +2006,8 @@ def chair_create(f):
         files = stage_files(wid, f.get("_files") or [], 1)
         ws = {"id": wid, "title": title, "created": _now(), "status": "open", "participants": people,
               "rounds": [{"n": 1, "status": "open", "opened": _now(), "prompt": prompt}], "files": files}
+        if f.get("discovery") == "on":
+            ws["protocol"] = "discovery-v1"
         STORE.put(wpath(wid, "workshop.json"), json.dumps(ws, indent=2, ensure_ascii=False) + "\n",
                   f"{wid}: created, round 1 open", create_only=True)
     return wid
@@ -1942,6 +2061,8 @@ def chair_rule(wid, f, then=None):
         rnd = current_round(ws)
         if ws.get("status") != "open" or not rnd or rnd["status"] != "unsealed" or str(rnd["n"]) != str(f.get("n")):
             raise ValueError("Rule on the latest unsealed round.")
+        if then == "next" and phase(ws, rnd["n"]) == "Discovery" and not ws["candidates"]:
+            raise ValueError("No candidates to evaluate. Close and reopen with a revised brief.")
         if uploads:
             ws.setdefault("files", []).extend(
                 stage_files(wid, uploads, rnd["n"] + 1, [x["name"] for x in ws.get("files", [])]))
@@ -1968,6 +2089,8 @@ def chair_next(wid, f):
         rnd = current_round(ws)
         if ws.get("status") != "open" or not rnd or rnd["status"] != "ruled":
             raise ValueError("Rule on the current round before opening the next one.")
+        if phase(ws, rnd["n"]) == "Discovery" and not ws["candidates"]:
+            raise ValueError("No candidates to evaluate. Close and reopen with a revised brief.")
         ws["rounds"].append({"n": rnd["n"] + 1, "status": "open", "opened": _now(), "prompt": prompt})
         save_ws(ws, sha, f"{wid}: round {rnd['n'] + 1} open")
 
