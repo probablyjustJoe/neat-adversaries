@@ -48,6 +48,19 @@ def sub(who, wid, n=1, **kw):
     return S.ws_submit(who, wid, n, kw or {"move": "pass", "reason": "ok"})
 
 
+# All passes must not silently turn into a recommendation on an empty pool.
+wid = S.chair_create({"id": "empty-discovery", "brief": "Test", "discovery": "on"})
+for member in ("chatgpt", "gemini", "claude"):
+    sub(member, wid)
+try:
+    S.chair_decide(wid, {"n": "1", "then": "next", "ruling": "Review all"})
+except ValueError as e:
+    check("No candidates" in str(e) and S.current_round(S.load_ws(wid)[0])["status"] == "unsealed",
+          "empty discovery cannot advance and remains closable")
+else:
+    check(False, "empty discovery advanced")
+S.chair_decide(wid, {"n": "1", "then": "close", "ruling": "No candidates"})
+
 # 1. Unseal interrupted while writing the digest: round is still unsealed, nothing lands late, page repairs it
 wid = make("fail-unseal")
 sub("chatgpt", wid)
